@@ -1,0 +1,2 @@
+[sefu/sessions/sefu/ed9b2f43-a169-4c0e-8159-dea69e76901f#L873] User: /status
+[sefu/sessions/sefu/ed9b2f43-a169-4c0e-8159-dea69e76901f#L874] Assistant: 🦞 OpenClaw 2026.11.2 (b556fdf) Current time: Wednesday, November 11th, 2026 - 13:42 (Europe/Bucharest) Reference UTC: 2026-11-11 11:42 UTC ⏱️ Uptime: gateway 19h 51m · system 9d 2h 🧠 Model: microsoft-foundry/gpt-5 🌐 Endpoint: unknown 🔑 Auth: api-key (microsoft-foun
