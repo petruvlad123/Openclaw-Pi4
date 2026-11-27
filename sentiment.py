@@ -1,6 +1,6 @@
 
 """
-MARKET SENTIMENT ANALYZER v3.1
+MARKET SENTIMENT ANALYZER v3.2
 
 Features:
 - Macro, Equity, Crypto and Market Structure scores
@@ -16,7 +16,8 @@ Features:
 - BTC / ETH / USDT Dominance
 - Altcoin Season Index
 - Market interpretation and opportunity alerts
-- Economic Calendar
+- Official US Economic Calendar: FOMC, CPI, Employment Situation
+- Calendar displayed in Romania local time only
 - IPO monitoring
 - SQLite historical database
 - Discord reporting
@@ -36,8 +37,9 @@ import sqlite3
 import os
 import re
 
-from datetime import datetime, timezone
-from typing import Optional
+from html.parser import HTMLParser
+from datetime import datetime, timezone, timedelta, date, time
+from zoneinfo import ZoneInfo
 
 
 # ============================================================
@@ -45,7 +47,7 @@ from typing import Optional
 # ============================================================
 
 CONFIG = {
-    "version": "3.1",
+    "version": "3.2",
 
     "output_dir": os.getenv(
         "SENTIMENT_OUTPUT_DIR",
@@ -61,10 +63,7 @@ CONFIG = {
     "discord_webhook": os.getenv("DISCORD_WEBHOOK", ""),
 
     "momentum_range": 0.05,
-
     "macro_momentum_range": 0.01,
-
-    # US10Y daily movement in percentage points.
     "us10y_point_range": 0.10,
 
     "minimum_data_quality": 60,
@@ -74,18 +73,6 @@ CONFIG = {
 
     "ipo_float_min": 0.02,
     "ipo_float_max": 0.10,
-
-    "calendar_keywords": [
-        "CPI", "PPI", "PCE", "GDP",
-        "Unemployment", "Non-Farm",
-        "Nonfarm", "Employment Change",
-        "Payroll", "FOMC",
-        "Federal Funds Rate",
-        "Monetary Policy",
-        "Retail Sales", "ISM", "PMI",
-        "Trade Balance", "Consumer Confidence",
-        "Durable Goods", "Housing"
-    ],
 
     "weights": {
         "dxy": 0.10,
@@ -111,9 +98,6 @@ HEADERS = {
     "Accept": "application/json"
 }
 
-
-USD_CURRENCIES = {"USD", "US"}
-
 STABLECOINS = {
     "usdt", "usdc", "dai", "busd",
     "tusd", "usde", "usds", "usdd",
@@ -125,6 +109,9 @@ WRAPPED_COINS = {
     "wbtc", "weth", "steth", "wsteth",
     "cbeth", "reth", "wbnb"
 }
+
+ET = ZoneInfo("America/New_York")
+BUCHAREST = ZoneInfo("Europe/Bucharest")
 
 
 # ============================================================
@@ -194,7 +181,6 @@ def get_vix_score(value):
 
 
 def format_score(value):
-
     return "N/A" if value is None else f"{value:.1f}/100"
 
 
@@ -295,9 +281,7 @@ def parse_price_range(value):
         return None
 
     try:
-
         values = [float(x) for x in numbers]
-
         return sum(values) / len(values)
 
     except (ValueError, TypeError):
@@ -305,7 +289,7 @@ def parse_price_range(value):
 
 
 # ============================================================
-# HTTP HELPER
+# HTTP HELPERS
 # ============================================================
 
 async def get_json(
@@ -345,17 +329,42 @@ async def get_json(
                 return await response.json(content_type=None)
 
         except asyncio.TimeoutError:
-
             print(f"[WARN] Timeout: {url[:85]}")
 
         except Exception as error:
-
             print(f"[WARN] Request failed: {url[:65]} | {error}")
 
         if attempt < retries:
             await asyncio.sleep(1)
 
     return None
+
+
+async def get_html(session, url):
+
+    try:
+
+        async with session.get(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "text/html"
+            },
+            timeout=aiohttp.ClientTimeout(total=25)
+        ) as response:
+
+            if response.status != 200:
+                print(
+                    f"[WARN] Calendar HTTP {response.status}: {url}"
+                )
+                return None
+
+            return await response.text()
+
+    except Exception as error:
+
+        print(f"[WARN] Calendar request failed: {error}")
+        return None
 
 
 # ============================================================
@@ -386,13 +395,11 @@ async def fetch_cnn_fg(session):
     try:
 
         current = data.get("fear_and_greed", {})
-
         score = safe_float(current.get("score"))
 
         if score is not None:
 
             score = clamp(score)
-
             print(f"[OK] CNN F&G: {score}")
 
             return score
@@ -408,15 +415,12 @@ async def fetch_cnn_fg(session):
             if score is not None:
 
                 print(f"[OK] CNN historical F&G: {score}")
-
                 return clamp(score)
 
     except Exception as error:
-
         print(f"[WARN] CNN parsing: {error}")
 
     print("[WARN] CNN F&G unavailable")
-
     return None
 
 
@@ -526,7 +530,6 @@ async def fetch_cmc_global(session):
     except Exception as error:
 
         print(f"[WARN] CMC global parsing: {error}")
-
         return None
 
 
@@ -540,9 +543,6 @@ async def fetch_usdt_marketcap(session):
     try:
 
         item = data["data"]["USDT"]
-
-        # CMC normally returns a list for symbol queries,
-        # but handle both list and dictionary formats.
 
         if isinstance(item, list):
             item = item[0]
@@ -559,7 +559,6 @@ async def fetch_usdt_marketcap(session):
     except Exception as error:
 
         print(f"[WARN] USDT market cap parsing: {error}")
-
         return None
 
 
@@ -580,14 +579,12 @@ async def fetch_alternative_fng(session):
         if value is not None:
 
             print(f"[OK] Alternative.me F&G: {value}")
-
             return clamp(value)
 
     except Exception:
         pass
 
     print("[WARN] Alternative.me F&G unavailable")
-
     return None
 
 
@@ -618,7 +615,6 @@ async def fetch_coingecko_markets(session):
         return None
 
     print(f"[OK] CoinGecko markets: {len(data)} assets")
-
     return data
 
 
@@ -642,8 +638,6 @@ def analyze_coingecko(coins):
             coin.get("price_change_percentage_7d_in_currency")
         )
 
-        # Fallback for API responses with a different field.
-
         if change is None:
             change = safe_float(
                 coin.get("price_change_percentage_7d")
@@ -654,8 +648,6 @@ def analyze_coingecko(coins):
 
         if change is not None:
             crypto_results[coin_id] = change / 100
-
-    # Altcoin season calculation.
 
     altseason = None
 
@@ -737,7 +729,6 @@ async def fetch_yahoo_ticker(session, ticker):
     try:
 
         result = data["chart"]["result"][0]
-
         quote = result["indicators"]["quote"][0]
 
         closes = [
@@ -765,8 +756,6 @@ async def fetch_yahoo_ticker(session, ticker):
 
         weekly_change = None
 
-        # Six closing prices = five trading-session intervals.
-
         if len(closes) >= 6:
 
             reference = closes[-6]
@@ -785,13 +774,11 @@ async def fetch_yahoo_ticker(session, ticker):
         }
 
         print(f"[OK] Yahoo {ticker}: {current:.2f}")
-
         return result_data
 
     except Exception as error:
 
         print(f"[WARN] Yahoo parsing {ticker}: {error}")
-
         return None
 
 
@@ -816,7 +803,6 @@ async def fetch_yahoo_with_fallback(session, tickers):
 
 
 async def fetch_dxy(session):
-
     return await fetch_yahoo_with_fallback(
         session,
         ["DX-Y.NYB", "DX=F"]
@@ -824,7 +810,6 @@ async def fetch_dxy(session):
 
 
 async def fetch_vix(session):
-
     return await fetch_yahoo_with_fallback(
         session,
         ["^VIX"]
@@ -832,7 +817,6 @@ async def fetch_vix(session):
 
 
 async def fetch_us10y(session):
-
     return await fetch_yahoo_with_fallback(
         session,
         ["^TNX"]
@@ -840,7 +824,6 @@ async def fetch_us10y(session):
 
 
 async def fetch_spy(session):
-
     return await fetch_yahoo_with_fallback(
         session,
         ["SPY"]
@@ -848,7 +831,6 @@ async def fetch_spy(session):
 
 
 async def fetch_qqq(session):
-
     return await fetch_yahoo_with_fallback(
         session,
         ["QQQ"]
@@ -856,91 +838,417 @@ async def fetch_qqq(session):
 
 
 # ============================================================
-# ECONOMIC CALENDAR
+# OFFICIAL ECONOMIC CALENDAR
 # ============================================================
 
-async def fetch_events(session):
+class CalendarHTMLParser(HTMLParser):
 
-    url = (
-        "https://nfs.faireconomy.media/"
-        "ff_calendar_thisweek.json"
+    def __init__(self):
+
+        super().__init__()
+
+        self.rows = []
+        self.current_row = None
+        self.lines = []
+
+    def handle_starttag(self, tag, attrs):
+
+        if tag.lower() == "tr":
+            self.current_row = []
+
+    def handle_data(self, data):
+
+        text = " ".join(data.split())
+
+        if not text:
+            return
+
+        self.lines.append(text)
+
+        if self.current_row is not None:
+            self.current_row.append(text)
+
+    def handle_endtag(self, tag):
+
+        if tag.lower() == "tr" and self.current_row is not None:
+
+            if self.current_row:
+                self.rows.append(" ".join(self.current_row))
+
+            self.current_row = None
+
+
+def parse_calendar_date(value):
+
+    value = " ".join(value.replace(",", " ").split())
+
+    formats = (
+        "%B %d %Y",
+        "%b %d %Y",
+        "%A %B %d %Y",
+        "%A %b %d %Y"
     )
 
-    events = await get_json(session, url)
+    for fmt in formats:
 
-    if not isinstance(events, list):
-        return []
+        try:
+            return datetime.strptime(value, fmt).date()
 
-    today = datetime.now(timezone.utc).date()
+        except ValueError:
+            continue
+
+    return None
+
+
+def make_calendar_event(event_date, event_time, title, category, source):
+
+    event_datetime_et = datetime.combine(
+        event_date,
+        event_time,
+        tzinfo=ET
+    )
+
+    event_datetime_local = event_datetime_et.astimezone(
+        BUCHAREST
+    )
+
+    return {
+        "title": title,
+        "category": category,
+        "datetime_utc": event_datetime_et.astimezone(
+            timezone.utc
+        ).isoformat(),
+
+        "date_local": event_datetime_local.strftime("%d.%m.%Y"),
+        "time_local": event_datetime_local.strftime("%H:%M"),
+
+        "source": source
+    }
+
+
+def parse_bls_calendar(html):
+
+    parser = CalendarHTMLParser()
+    parser.feed(html)
 
     results = []
 
-    for event in events:
+    for row in parser.rows:
 
-        if str(event.get("impact", "")).lower() != "high":
+        normalized = row.lower()
+
+        if "consumer price index" in normalized:
+
+            title = "US CPI Report"
+            category = "CPI"
+
+        elif "employment situation" in normalized:
+
+            title = "US Employment Situation (Unemployment Rate + NFP)"
+            category = "EMPLOYMENT"
+
+        else:
             continue
 
-        currency = (
-            event.get("country")
-            or event.get("currency", "")
-        ).upper()
+        date_match = re.search(
+            r"((?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+)?"
+            r"(January|February|March|April|May|June|July|August|"
+            r"September|October|November|December)\s+"
+            r"\d{1,2},?\s+\d{4}",
+            row,
+            re.IGNORECASE
+        )
 
-        if currency not in USD_CURRENCIES:
+        time_match = re.search(
+            r"\b(\d{1,2}:\d{2}\s*[AP]M)\b",
+            row,
+            re.IGNORECASE
+        )
+
+        if not date_match or not time_match:
             continue
 
-        title = event.get("title", "")
+        event_date = parse_calendar_date(date_match.group(0))
 
-        if not any(
-            keyword.lower() in title.lower()
-            for keyword in CONFIG["calendar_keywords"]
-        ):
+        if event_date is None:
             continue
 
         try:
 
-            event_date = datetime.strptime(
-                event["date"][:10],
-                "%Y-%m-%d"
-            ).date()
+            event_time = datetime.strptime(
+                time_match.group(1).upper().replace(" ", ""),
+                "%I:%M%p"
+            ).time()
 
-            diff = (event_date - today).days
-
-            if not 0 <= diff <= 2:
-                continue
-
-            results.append({
-                "title": title,
-                "date": str(event_date),
-                "time": event.get("time", "N/A"),
-                "diff": diff,
-                "currency": currency
-            })
-
-        except Exception:
+        except ValueError:
             continue
 
-    print(f"[OK] Economic calendar: {len(results)} events")
+        results.append(
+            make_calendar_event(
+                event_date,
+                event_time,
+                title,
+                category,
+                "US Bureau of Labor Statistics"
+            )
+        )
 
     return results
 
 
-def calculate_event_risk(events):
+def parse_fomc_calendar(html):
+
+    parser = CalendarHTMLParser()
+    parser.feed(html)
+
+    text = "\n".join(parser.lines)
+
+    results = []
+
+    # The Fed page groups meeting dates under year headings.
+    sections = re.finditer(
+        r"(\d{4})\s+FOMC Meetings(.*?)(?=\d{4}\s+FOMC Meetings|$)",
+        text,
+        re.IGNORECASE | re.DOTALL
+    )
+
+    month_pattern = (
+        r"(January|February|March|April|May|June|July|August|"
+        r"September|October|November|December)"
+    )
+
+    for section in sections:
+
+        year = int(section.group(1))
+        section_text = section.group(2)
+
+        matches = re.finditer(
+            month_pattern
+            + r"\s+(\d{1,2})\s*[-–]\s*(\d{1,2})",
+            section_text,
+            re.IGNORECASE
+        )
+
+        for match in matches:
+
+            month_name = match.group(1)
+            meeting_end_day = int(match.group(3))
+
+            try:
+
+                month_number = datetime.strptime(
+                    month_name,
+                    "%B"
+                ).month
+
+                event_date = date(
+                    year,
+                    month_number,
+                    meeting_end_day
+                )
+
+                # FOMC statement is normally released at 14:00 ET
+                # on the second day of a scheduled two-day meeting.
+
+                event_time = time(14, 0)
+
+                results.append(
+                    make_calendar_event(
+                        event_date,
+                        event_time,
+                        "US FOMC Rate Decision",
+                        "FOMC",
+                        "Federal Reserve"
+                    )
+                )
+
+            except ValueError:
+                continue
+
+    return results
+
+
+async def fetch_events(session):
+
+    current_year = datetime.now(timezone.utc).year
+
+    urls = {
+        "bls_current": (
+            f"https://www.bls.gov/schedule/{current_year}/home.htm"
+        ),
+
+        "bls_next": (
+            f"https://www.bls.gov/schedule/{current_year + 1}/home.htm"
+        ),
+
+        "fed": (
+            "https://www.federalreserve.gov/"
+            "monetarypolicy/fomccalendars.htm"
+        )
+    }
+
+    fetched = await asyncio.gather(
+        get_html(session, urls["bls_current"]),
+        get_html(session, urls["bls_next"]),
+        get_html(session, urls["fed"]),
+        return_exceptions=True
+    )
+
+    source_results = {}
+
+    for name, result in zip(urls.keys(), fetched):
+
+        if isinstance(result, Exception):
+            source_results[name] = None
+        else:
+            source_results[name] = result
+
+    events = []
+
+    bls_available = False
+    fed_available = False
+
+    for name in ("bls_current", "bls_next"):
+
+        html = source_results.get(name)
+
+        if html:
+
+            bls_available = True
+
+            try:
+                events.extend(parse_bls_calendar(html))
+
+            except Exception as error:
+                print(f"[WARN] BLS calendar parsing: {error}")
+
+    fed_html = source_results.get("fed")
+
+    if fed_html:
+
+        fed_available = True
+
+        try:
+            events.extend(parse_fomc_calendar(fed_html))
+
+        except Exception as error:
+            print(f"[WARN] Fed calendar parsing: {error}")
+
+    if not bls_available and not fed_available:
+
+        print("[ERROR] All official calendar sources unavailable")
+
+        return {
+            "status": "UNAVAILABLE",
+            "events": []
+        }
+
+    now_utc = datetime.now(timezone.utc)
+
+    unique_events = {}
+
+    for event in events:
+
+        try:
+
+            event_datetime = datetime.fromisoformat(
+                event["datetime_utc"]
+            )
+
+            if event_datetime <= now_utc:
+                continue
+
+            unique_events[event["datetime_utc"]] = event
+
+        except Exception:
+            continue
+
+    sorted_events = sorted(
+        unique_events.values(),
+        key=lambda item: item["datetime_utc"]
+    )
+
+    if bls_available and fed_available:
+        status = "OK"
+    else:
+        status = "PARTIAL"
+
+    print(
+        f"[OK] Official economic calendar: "
+        f"{len(sorted_events)} upcoming events | {status}"
+    )
+
+    return {
+        "status": status,
+        "events": sorted_events
+    }
+
+
+def calculate_event_risk(events, now_utc=None):
 
     if not events:
         return 0
 
-    today_count = sum(
-        1 for event in events
-        if event["diff"] == 0
-    )
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
 
-    if today_count >= 2:
-        return 90
+    try:
 
-    if today_count == 1:
-        return 70
+        next_event = min(
+            events,
+            key=lambda item: item["datetime_utc"]
+        )
 
-    return 35
+        event_datetime = datetime.fromisoformat(
+            next_event["datetime_utc"]
+        )
+
+        hours_remaining = (
+            event_datetime - now_utc
+        ).total_seconds() / 3600
+
+        if hours_remaining <= 24:
+            return 70
+
+        if hours_remaining <= 48:
+            return 50
+
+        if hours_remaining <= 168:
+            return 30
+
+        if hours_remaining <= 336:
+            return 15
+
+        return 0
+
+    except Exception:
+        return 0
+
+
+def format_countdown(event, now_utc):
+
+    try:
+
+        event_datetime = datetime.fromisoformat(
+            event["datetime_utc"]
+        )
+
+        seconds = max(
+            0,
+            int((event_datetime - now_utc).total_seconds())
+        )
+
+        days, remainder = divmod(seconds, 86400)
+        hours, remainder = divmod(remainder, 3600)
+        minutes, _ = divmod(remainder, 60)
+
+        if days:
+            return f"{days}d {hours}h {minutes}m"
+
+        return f"{hours}h {minutes}m"
+
+    except Exception:
+        return "N/A"
 
 
 # ============================================================
@@ -967,7 +1275,6 @@ async def fetch_ipos(session):
         return []
 
     raw_data = data.get("data", {})
-
     rows = []
 
     for section in ("upcoming", "priced", "filed"):
@@ -1125,10 +1432,6 @@ def interpret_market(
             "message": message
         })
 
-    # --------------------------------------------------------
-    # VIX
-    # --------------------------------------------------------
-
     if vix:
 
         value = vix["price"]
@@ -1173,10 +1476,6 @@ def interpret_market(
                 "dar riscul nu dispare."
             )
 
-    # --------------------------------------------------------
-    # CNN FEAR & GREED
-    # --------------------------------------------------------
-
     if cnn_fg is not None:
 
         if cnn_fg <= 20:
@@ -1198,10 +1497,6 @@ def interpret_market(
                 "Atentie la evaluari si la riscul de corectie."
             )
 
-    # --------------------------------------------------------
-    # CRYPTO FEAR & GREED
-    # --------------------------------------------------------
-
     if crypto_fg is not None:
 
         if crypto_fg <= 20:
@@ -1222,10 +1517,6 @@ def interpret_market(
                 "Crypto Fear & Greed peste 80. Optimism excesiv. "
                 "Atentie la riscul de supraincalzire."
             )
-
-    # --------------------------------------------------------
-    # DXY
-    # --------------------------------------------------------
 
     if dxy:
 
@@ -1249,13 +1540,8 @@ def interpret_market(
                 "activelor riscante, inclusiv crypto."
             )
 
-    # --------------------------------------------------------
-    # US10Y
-    # --------------------------------------------------------
-
     if us10y:
 
-        # Difference in percentage points, not relative percent.
         delta = (
             us10y["price"] - us10y["previous_price"]
         )
@@ -1278,10 +1564,6 @@ def interpret_market(
                 "Randamentul US10Y scade. Poate reduce presiunea "
                 "asupra activelor riscante."
             )
-
-    # --------------------------------------------------------
-    # EQUITY MOMENTUM
-    # --------------------------------------------------------
 
     if spy and spy["weekly_change"] is not None:
 
@@ -1313,10 +1595,6 @@ def interpret_market(
                 "NASDAQ a scazut cu cel putin 5% in cinci sesiuni."
             )
 
-    # --------------------------------------------------------
-    # BTC / ETH MOMENTUM
-    # --------------------------------------------------------
-
     if btc_change is not None and eth_change is not None:
 
         if btc_change > 0 and eth_change > 0:
@@ -1336,10 +1614,6 @@ def interpret_market(
                 "BTC si ETH au momentum negativ pe 7 zile. "
                 "Tendinta recenta este slaba."
             )
-
-    # --------------------------------------------------------
-    # USDT DOMINANCE
-    # --------------------------------------------------------
 
     if usdt_dom is not None:
 
@@ -1363,10 +1637,6 @@ def interpret_market(
                 "o dovada a intrarilor de capital."
             )
 
-    # --------------------------------------------------------
-    # ALTCOIN SEASON
-    # --------------------------------------------------------
-
     if altseason:
 
         index = altseason["index"]
@@ -1389,10 +1659,6 @@ def interpret_market(
                 "BTC depaseste majoritatea altcoin-urilor analizate. "
                 "Dominanta performantei este la Bitcoin."
             )
-
-    # --------------------------------------------------------
-    # COMBINED SIGNALS
-    # --------------------------------------------------------
 
     if (
         vix
@@ -1512,7 +1778,6 @@ def save_history(record):
         connection.commit()
 
     finally:
-
         connection.close()
 
 
@@ -1544,17 +1809,12 @@ async def send_discord(session, report):
             ) as response:
 
                 if response.status not in (200, 204):
-
-                    print(
-                        f"[WARN] Discord HTTP {response.status}"
-                    )
+                    print(f"[WARN] Discord HTTP {response.status}")
 
                 else:
-
                     print("[OK] Discord message sent")
 
         except Exception as error:
-
             print(f"[WARN] Discord: {error}")
 
 
@@ -1705,7 +1965,21 @@ async def main():
         cmc_global = data["cmc_global"]
         usdt_mcap = data["usdt_mcap"]
 
-        events = data["events"] or []
+        calendar_data = data["events"]
+
+        if isinstance(calendar_data, dict):
+
+            events = calendar_data.get("events", [])
+            calendar_status = calendar_data.get(
+                "status",
+                "UNAVAILABLE"
+            )
+
+        else:
+
+            events = []
+            calendar_status = "UNAVAILABLE"
+
         ipos = data["ipos"] or []
 
         # ----------------------------------------------------
@@ -1780,8 +2054,6 @@ async def main():
 
         scores = {}
 
-        # DXY
-
         scores["dxy"] = (
             normalize_momentum(
                 -dxy["daily_change"],
@@ -1789,8 +2061,6 @@ async def main():
             )
             if dxy else None
         )
-
-        # VIX
 
         if vix:
 
@@ -1802,9 +2072,6 @@ async def main():
 
             scores["vix"] = None
             vix_zone = "N/A"
-
-        # US10Y
-        # Use absolute percentage-point change, not relative percent.
 
         if us10y:
 
@@ -1821,11 +2088,7 @@ async def main():
 
             scores["us10y"] = None
 
-        # CNN F&G
-
         scores["cnn_fg"] = cnn_fg
-
-        # S&P 500
 
         scores["sp500"] = (
             normalize_momentum(spy["weekly_change"])
@@ -1833,19 +2096,13 @@ async def main():
             else None
         )
 
-        # NASDAQ
-
         scores["nasdaq"] = (
             normalize_momentum(qqq["weekly_change"])
             if qqq and qqq["weekly_change"] is not None
             else None
         )
 
-        # Crypto F&G
-
         scores["crypto_fg"] = crypto_fg
-
-        # BTC / ETH momentum
 
         scores["btc_momentum"] = (
             normalize_momentum(btc_change)
@@ -1859,14 +2116,10 @@ async def main():
             else None
         )
 
-        # Altseason
-
         scores["altseason"] = (
             altseason["index"]
             if altseason else None
         )
-
-        # USDT dominance
 
         if usdt_dom is not None:
 
@@ -1959,7 +2212,12 @@ async def main():
         # EVENT RISK
         # ----------------------------------------------------
 
-        event_risk = calculate_event_risk(events)
+        now = datetime.now(timezone.utc)
+
+        event_risk = calculate_event_risk(
+            events,
+            now
+        )
 
         # ----------------------------------------------------
         # MARKET INTERPRETATION
@@ -1984,13 +2242,11 @@ async def main():
         # REPORT
         # ----------------------------------------------------
 
-        now = datetime.now(timezone.utc)
-
         lines = [
 
             f"📊 MARKET SENTIMENT ANALYZER v{CONFIG['version']}",
 
-            f"🕒 Date: {now.strftime('%Y-%m-%d %H:%M UTC')}",
+            f"🕒 Date: {now.astimezone(BUCHAREST).strftime('%Y-%m-%d %H:%M')} (Romania)",
 
             "=" * 45,
 
@@ -2133,34 +2389,65 @@ async def main():
 
             "=" * 45,
 
-            "⚠️ ECONOMIC EVENT RISK",
+            "🇺🇸 NEXT MAJOR US MACRO EVENT",
 
             f"Event Risk: {event_risk}/100",
 
             ""
         ]
 
-        if events:
+        if calendar_status == "UNAVAILABLE":
 
-            for event in events:
+            lines.extend([
+                "❌ ECONOMIC CALENDAR UNAVAILABLE",
+                "Could not retrieve official Fed/BLS schedules.",
+                "No conclusion can be drawn about upcoming events.",
+                ""
+            ])
 
-                label = {
-                    0: "TODAY",
-                    1: "TOMORROW",
-                    2: "IN 2 DAYS"
-                }.get(event["diff"], "")
+        elif events:
 
-                lines.append(
-                    f"📅 {event['title']} | "
-                    f"{event['date']} | "
-                    f"{event['time']} | {label}"
-                )
+            event = events[0]
+
+            lines.extend([
+                "🔴 HIGH IMPACT",
+                f"📌 {event['title']}",
+                f"📅 Data: {event['date_local']}",
+                f"🕒 Ora: {event['time_local']} (Romania)",
+                f"⏳ Time remaining: {format_countdown(event, now)}",
+                f"📡 Source: {event['source']}",
+                ""
+            ])
+
+            if event["category"] == "FOMC":
+
+                lines.extend([
+                    "ℹ️ FOMC statement: normally released at 14:00 ET.",
+                    "ℹ️ The Fed press conference normally starts at 14:30 ET.",
+                    ""
+                ])
+
+            elif event["category"] == "EMPLOYMENT":
+
+                lines.extend([
+                    "ℹ️ Includes Unemployment Rate and Nonfarm Payrolls.",
+                    ""
+                ])
 
         else:
 
-            lines.append(
-                "ℹ️ No matching high-impact USD events detected."
-            )
+            lines.extend([
+                "ℹ️ No upcoming FOMC, CPI or Employment Situation events found.",
+                ""
+            ])
+
+        if calendar_status == "PARTIAL":
+
+            lines.extend([
+                "⚠️ Calendar status: PARTIAL",
+                "At least one official source was unavailable.",
+                ""
+            ])
 
         # ----------------------------------------------------
         # INTERPRETATION
@@ -2189,11 +2476,30 @@ async def main():
             ("CMC Global", cmc_global),
             ("CMC USDT", usdt_mcap),
             ("CoinGecko", data["coingecko"]),
-            ("Economic Calendar", events),
+            ("Economic Calendar", calendar_status),
             ("Nasdaq IPO", ipos)
         ]
 
         for name, value in source_status:
+
+            if name == "Economic Calendar":
+
+                status = str(value)
+
+                if status == "OK":
+                    icon = "✅"
+
+                elif status == "PARTIAL":
+                    icon = "⚠️"
+
+                else:
+                    icon = "❌"
+
+                lines.append(
+                    f"{icon} {name}: {status}"
+                )
+
+                continue
 
             available = (
                 value is not None
@@ -2278,7 +2584,7 @@ async def main():
 
         filepath = os.path.join(
             CONFIG["output_dir"],
-            f"sentiment_report_{now.strftime('%Y-%m-%d')}.txt"
+            f"sentiment_report_{now.astimezone(BUCHAREST).strftime('%Y-%m-%d')}.txt"
         )
 
         try:
@@ -2305,7 +2611,7 @@ async def main():
 
             record = {
 
-                "date": now.strftime("%Y-%m-%d"),
+                "date": now.astimezone(BUCHAREST).strftime("%Y-%m-%d"),
                 "timestamp": now.isoformat(),
 
                 "global": global_score,
