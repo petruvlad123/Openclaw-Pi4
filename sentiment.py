@@ -1,5 +1,10 @@
 """
-MARKET SENTIMENT ANALYZER v3.3
+MARKET SENTIMENT ANALYZER v3.4
+
+v3.4:
+- Calendar CPI / Employment: API oficial FRED (cheie gratuita)
+- BLS iCal doar cu User-Agent care include emailul de contact; fara imitare de browser
+- CMC optional: fara cheie nu mai apare ca eroare
 
 Modificari fata de v3.2:
 - Calendar BLS: iCal -> pagini HTML -> rezerva statica (marcata in raport)
@@ -12,10 +17,14 @@ Modificari fata de v3.2:
 - Data cotatiei Yahoo, incarcare .env, motivul erorilor in raport
 
 Dependinte: pip install aiohttp
-Variabile (mediu sau .env langa script): CMC_API_KEY, DISCORD_WEBHOOK
+Variabile (mediu sau .env langa script):
+    FRED_API_KEY       recomandat (calendar CPI / Employment)
+    DISCORD_WEBHOOK    optional
+    CMC_API_KEY        optional
+    BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v3_3.py --test
+    python3 sentiment_v3_4.py --test
 """
 
 import asyncio
@@ -53,7 +62,9 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "3.3",
+    "version": "3.4",
+    "fred_api_key": os.getenv("FRED_API_KEY") or "7bf70cdd18ef3af6add2e49be98bf021",
+    "bls_contact_email": os.getenv("BLS_CONTACT_EMAIL", ""),
     "output_dir": os.getenv("SENTIMENT_OUTPUT_DIR", "/home/pi/productie/raport_sentiment/"),
     "database": os.getenv("SENTIMENT_DB", "/home/pi/productie/raport_sentiment/sentiment.db"),
     "cmc_api_key": os.getenv("CMC_API_KEY", ""),
@@ -217,7 +228,7 @@ async def request(session, name, url, headers=None, as_json=True, timeout=20, re
             print(f"[WARN] {name}: timeout")
         except Exception as error:
             ERRORS[name] = type(error).__name__
-            print(f"[WARN] {name}: {type(error).__name__}: {error}")
+            print(f"[WARN] {name}: {type(error).__name__}")
         if attempt < retries:
             await asyncio.sleep(2)
     return None
@@ -260,7 +271,6 @@ async def fetch_cnn_fg(session):
 async def fetch_cmc(session, name, endpoint):
     key = CONFIG["cmc_api_key"]
     if not key:
-        ERRORS[name] = "CMC_API_KEY lipseste"
         return None
     return await request(
         session, name, "https://pro-api.coinmarketcap.com" + endpoint,
@@ -544,22 +554,6 @@ def html_to_text(html):
     return "\n".join(parser.parts)
 
 
-def parse_bls_html(html):
-    pattern = re.compile(
-        r"(?:Monday|Tuesday|Wednesday|Thursday|Friday),\s+"
-        r"([A-Z][a-z]+)\s+(\d{1,2}),\s+(\d{4})\s+"
-        r"(\d{1,2}:\d{2}\s*[AP]M)\s+"
-        r"(Consumer Price Index|Employment Situation)\s+for\b"
-    )
-    results = []
-    for month, day, year, clock, summary in pattern.findall(html_to_text(html)):
-        when = datetime.strptime(
-            f"{month} {day} {year} {clock.replace(' ', '')}", "%B %d %Y %I:%M%p"
-        ).replace(tzinfo=ET)
-        results.append(make_event(bls_category(summary), when, "BLS HTML"))
-    return results
-
-
 def parse_fomc(html):
     months = {m: i for i, m in enumerate(
         ("jan", "feb", "mar", "apr", "may", "jun",
@@ -595,26 +589,61 @@ def upcoming(events, now):
     return sorted(unique.values(), key=lambda e: e["datetime"])
 
 
-async def fetch_bls_events(session, now):
-    headers = {**BROWSER_HEADERS, "Accept": "text/calendar,text/html,*/*"}
-    events = []
-    text = await request(
-        session, "BLS iCal", "https://www.bls.gov/schedule/news_release/bls.ics",
-        headers=headers, as_json=False, timeout=25,
-    )
-    if text:
-        events = upcoming(parse_bls_ics(text), now)
+FRED_RELEASES = {"CPI": 10, "EMPLOYMENT": 50}
 
-    if {e["category"] for e in events} != {"CPI", "EMPLOYMENT"}:
-        year = now.astimezone(ET).year
-        for target in (year, year + 1):
-            html = await request(
-                session, f"BLS HTML {target}",
-                f"https://www.bls.gov/schedule/{target}/home.htm",
-                headers=headers, as_json=False, timeout=25,
-            )
-            if html:
-                events += parse_bls_html(html)
+
+def parse_fred_dates(data, category):
+    """FRED da doar data; ora 08:30 ET este ora obisnuita BLS."""
+    return [
+        make_event(category,
+                   datetime.combine(date.fromisoformat(item["date"]), time(8, 30), ET),
+                   "FRED (data; ora standard 08:30 ET)")
+        for item in data["release_dates"]
+    ]
+
+
+async def fetch_fred_events(session, now):
+    key = CONFIG["fred_api_key"]
+    if not key:
+        return []
+    events = []
+    for category, release_id in FRED_RELEASES.items():
+        name = f"FRED {category}"
+        url = ("https://api.stlouisfed.org/fred/release/dates"
+               f"?release_id={release_id}&api_key={key}&file_type=json"
+               "&include_release_dates_with_no_data=true"
+               f"&realtime_start={now.astimezone(ET).year}-01-01"
+               "&sort_order=asc&limit=1000")
+        data = await request(session, name, url)
+        if data is None:
+            continue
+        try:
+            found = upcoming(parse_fred_dates(data, category), now)
+            if not found:
+                ERRORS[name] = "Nicio data viitoare in raspuns"
+            events += found
+        except Exception as error:
+            # fara textul erorii: URL-ul contine cheia
+            ERRORS[name] = f"Format neasteptat ({type(error).__name__})"
+    return events
+
+
+async def fetch_bls_events(session, now):
+    """FRED, apoi BLS iCal pentru categoriile lipsa."""
+    events = await fetch_fred_events(session, now)
+    found = {e["category"] for e in events}
+    email = CONFIG["bls_contact_email"]
+    if found != set(FRED_RELEASES) and email:
+        text = await request(
+            session, "BLS iCal", "https://www.bls.gov/schedule/news_release/bls.ics",
+            headers={"User-Agent": f"MarketSentimentAnalyzer/3.4 ({email})",
+                     "Accept": "text/calendar"},
+            as_json=False, timeout=25, retries=0,
+        )
+        if text:
+            events += [e for e in parse_bls_ics(text) if e["category"] not in found]
+    elif not found and not CONFIG["fred_api_key"]:
+        ERRORS["Calendar CPI/Employment"] = "FRED_API_KEY lipseste; folosesc rezerva"
     return upcoming(events, now)
 
 
@@ -1147,7 +1176,9 @@ def build_report(data, now):
 
 async def main(test_mode=False):
     print(f"MARKET SENTIMENT ANALYZER v{CONFIG['version']}")
-    print(f"CMC_API_KEY: {'setata' if CONFIG['cmc_api_key'] else 'LIPSA'}")
+    for label, key in (("FRED_API_KEY", "fred_api_key"),
+                       ("CMC_API_KEY (optional)", "cmc_api_key")):
+        print(f"{label}: {'setata' if CONFIG[key] else 'LIPSA'}")
     success = True
 
     async with aiohttp.ClientSession(
