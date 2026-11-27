@@ -21,3 +21,7 @@ cron.log
 
 # Env files
 .env
+
+# App data and local state
+memory/
+*.sqlite3
