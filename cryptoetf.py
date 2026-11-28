@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Patch sigur pentru cryptoetf.py v10.0 -> v10.1.
+"""Patch sigur pentru cryptoetf.py v10.0/v10.1 -> v10.2 (treasury live).
 
 Ruleaza din acelasi director cu cryptoetf.py:
-    python3 patch_cryptoetf_v10_1.py
+    python3 patch_cryptoetf_v10_2.py
 
 Patcherul creeaza o singura copie de siguranta si modifica doar functiile
 cu probleme. Template-ul HTML si setarile de publicare raman intacte.
@@ -22,20 +22,14 @@ BACKUP = TARGET.with_name("cryptoetf.py.before_v10_1.bak")
 
 
 def replace_function(source: str, name: str, replacement: str) -> str:
-    """Inlocuieste o functie completa, pastrand restul fisierului neatins."""
-    marker = f"def {name}("
-    start = source.find(marker)
-    if start < 0:
+    """Inlocuieste doar liniile functiei, pastrand restul fisierului neatins."""
+    node = next((n for n in ast.parse(source).body
+                 if isinstance(n, ast.FunctionDef) and n.name == name), None)
+    if node is None:
         raise RuntimeError(f"Nu am gasit functia {name}().")
-    line_start = source.rfind("\n", 0, start) + 1
-    next_def = source.find("\ndef ", start + len(marker))
-    if next_def < 0:
-        end = len(source)
-        suffix = ""
-    else:
-        end = next_def
-        suffix = source[next_def + 1:]
-    return source[:line_start] + replacement.rstrip() + "\n\n" + suffix
+    lines = source.splitlines(keepends=True)
+    return ("".join(lines[:node.lineno - 1]) + replacement.rstrip() + "\n"
+            + "".join(lines[node.end_lineno:]))
 
 
 def replace_once(source: str, old: str, new: str, label: str) -> str:
@@ -592,41 +586,263 @@ EXTRACT_HOLDINGS = r'''def extract_reported_holdings(text: str, asset: str) -> O
     return None
 '''
 
-GET_TREASURY = r'''def get_treasury(asset: str, price: Optional[float]) -> Dict:
-    config = {
-        "BTC": {"company": "Strategy", "ticker": "MSTR", "cik": "0001050446"},
-        "ETH": {"company": "BitMine", "ticker": "BMNR", "cik": "0001829311"},
-    }[asset]
-    result = {
-        **config, "holdings": None, "holdings_value_musd": None,
-        "pct_supply": None, "date": None, "source": "N/A",
-    }
+GET_TREASURY = r'''# === TREASURY LIVE START ===
+import json
+import os
+import re
+import time
+from datetime import date, datetime
+from pathlib import Path
 
-    for filing in sec_recent_8k(config["cik"]):
-        filing_text = sec_filing_text(
-            config["cik"], filing["accession"], filing.get("primary_document", "")
-        )
-        if not filing_text:
+import requests
+
+TR_BASE = Path(__file__).resolve().parent
+TR_CACHE = TR_BASE / "treasury_cache.json"
+TR_STALE_DAYS = 10      # ambele companii raporteaza de regula saptamanal
+TR_MAX_FILINGS = 30     # cate 8-K-uri recente verificam
+
+TR_CONFIG = {
+    "BTC": {"company": "Strategy", "ticker": "MSTR",
+            "cik": "0001050446", "cg_id": "bitcoin"},
+    "ETH": {"company": "BitMine", "ticker": "BMNR",
+            "cik": "0001829311", "cg_id": "ethereum"},
+}
+
+TR_MONTH_DATE = r"([A-Z][a-z]+ \d{1,2}, \d{4})"
+
+
+def _tr_fetch(url: str, headers: Dict, params: Optional[Dict] = None):
+    """GET cu 3 incercari. Erorile sunt afisate mereu, nu doar in DEBUG."""
+    for attempt in range(3):
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=25)
+            if response.status_code == 200:
+                return response
+            print(f"[Treasury] HTTP {response.status_code}: {url}")
+            if response.status_code not in (429, 500, 502, 503, 504):
+                return None
+        except requests.RequestException as exc:
+            print(f"[Treasury] {type(exc).__name__}: {url}")
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def _tr_sec(url: str):
+    agent = os.environ.get("SEC_USER_AGENT", "").strip()
+    time.sleep(0.2)  # SEC limiteaza la 10 cereri/secunda
+    return _tr_fetch(url, {"User-Agent": agent, "Accept-Encoding": "gzip, deflate"})
+
+
+def _tr_iso(text: str) -> Optional[str]:
+    try:
+        return datetime.strptime(text, "%B %d, %Y").date().isoformat()
+    except ValueError:
+        return None
+
+
+def _tr_clean(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+
+def _tr_parse_mstr(html: str) -> List[Dict]:
+    """Citeste tabelul 'BTC Update'. Strategy pune cifra in tabel, nu in fraza.
+
+    Ultimele 3 coloane sunt: detineri totale, cost total (mld), cost mediu.
+    """
+    found = []
+    from bs4 import BeautifulSoup
+    for table in BeautifulSoup(html, "html.parser").find_all("table"):
+        text = _tr_clean(table.get_text(" ", strip=True))
+        if not re.search(r"Aggregate\s*BTC\s*Holdings", text, re.I):
             continue
-        holdings = extract_reported_holdings(filing_text, asset)
-        if holdings is not None:
-            result["holdings"] = holdings
-            result["date"] = filing["date"]
-            result["source"] = "SEC EDGAR 8-K / Exhibit 99 (extractie automata)"
-            break
+        dates = [d for d in map(_tr_iso, re.findall(r"As of " + TR_MONTH_DATE, text)) if d]
+        if not dates:
+            continue
+        for row in table.find_all("tr"):
+            line = _tr_clean(row.get_text(" ", strip=True))
+            if re.search(r"[A-Za-z]", line):
+                continue  # antet
+            line = re.sub(r"\(\d\)", "", line)  # note de subsol
+            numbers = re.findall(r"\d[\d,]*(?:\.\d+)?", line)
+            if len(numbers) < 3:
+                continue
+            holdings, total_bn, average = (
+                float(n.replace(",", "")) for n in numbers[-3:]
+            )
+            # Control de coerenta: detineri x cost mediu = cost total (+/-2%).
+            implied_bn = holdings * average / 1e9
+            if total_bn > 0 and abs(implied_bn / total_bn - 1) < 0.02:
+                found.append({"holdings": holdings, "date": max(dates)})
+    return found
 
-    # Ultima valoare oficiala verificata pentru BitMine: detineri la 22 Nov 2026.
-    # Nu presupunem ca Strategy are aceeasi data/valoare; pentru BTC fara SEC nu afisam fallback.
-    if result["holdings"] is None and asset == "ETH":
-        result["holdings"] = 6_085_564.0
-        result["date"] = "2026-11-22"
-        result["source"] = "FALLBACK OFFICIAL BITMINE SEC 8-K (as of 2026-11-22)"
 
-    if price and result["holdings"]:
-        result["holdings_value_musd"] = round(
-            result["holdings"] * price / 1_000_000, 1
-        )
+def _tr_parse_bmnr(html: str) -> List[Dict]:
+    """Citeste fraza 'As of <data> ... holdings are comprised of N ETH'."""
+    from bs4 import BeautifulSoup
+    text = _tr_clean(BeautifulSoup(html, "html.parser").get_text(" ", strip=True))
+    pattern = (r"As of " + TR_MONTH_DATE +
+               r".{0,120}?crypto\s+holdings\s+(?:are\s+|were\s+)?"
+               r"(?:comprised|consisting)\s+of\s+([\d,]{7,})\s*ETH\b")
+    found = []
+    for match in re.finditer(pattern, text, re.I):
+        as_of = _tr_iso(match.group(1))
+        if as_of:
+            found.append({"holdings": float(match.group(2).replace(",", "")),
+                          "date": as_of})
+    return found
+
+
+def _tr_from_sec(asset: str) -> Optional[Dict]:
+    agent = os.environ.get("SEC_USER_AGENT", "")
+    if "@" not in agent or "example.com" in agent.lower():
+        print("[Treasury] SEC_USER_AGENT lipsa/invalid in .env; sar peste SEC.")
+        return None
+
+    cik = TR_CONFIG[asset]["cik"]
+    response = _tr_sec(f"https://data.sec.gov/submissions/CIK{cik}.json")
+    if not response:
+        return None
+    try:
+        recent = response.json()["filings"]["recent"]
+        filings = [
+            (acc, doc) for form, acc, doc in zip(
+                recent["form"], recent["accessionNumber"], recent["primaryDocument"])
+            if form in ("8-K", "8-K/A")
+        ][:TR_MAX_FILINGS]
+    except (ValueError, KeyError, TypeError):
+        print("[Treasury] Raspuns SEC neasteptat.")
+        return None
+
+    parser = _tr_parse_mstr if asset == "BTC" else _tr_parse_bmnr
+    for accession, primary in filings:  # de la cel mai nou la cel mai vechi
+        base = (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
+                f"{accession.replace('-', '')}/")
+        hits, names = [], [primary]
+        doc = _tr_sec(base + primary)
+        if doc:
+            hits = parser(doc.text)
+        if not hits:
+            # Cautam in celelalte documente (BitMine pune cifra in Exhibit 99.1)
+            index = _tr_sec(base + "index.json")
+            try:
+                items = index.json()["directory"]["item"] if index else []
+                names = [
+                    i["name"] for i in items
+                    if i["name"].lower().endswith((".htm", ".html"))
+                    and i["name"] != primary
+                    and "index" not in i["name"].lower()
+                    and not re.fullmatch(r"R\d+\.htm", i["name"])
+                ]
+            except (ValueError, KeyError, TypeError):
+                names = []
+            for name in names[:6]:
+                extra = _tr_sec(base + name)
+                if extra:
+                    hits = parser(extra.text)
+                if hits:
+                    break
+        if hits:
+            best = max(hits, key=lambda h: h["date"])
+            return {**best, "source": "SEC EDGAR 8-K"}
+    return None
+
+
+def _tr_from_coingecko(asset: str) -> Optional[Dict]:
+    cfg = TR_CONFIG[asset]
+    headers = {"accept": "application/json"}
+    key = os.environ.get("COINGECKO_API_KEY", "").strip()
+    if key:
+        headers["x-cg-demo-api-key"] = key
+    response = _tr_fetch(
+        f"https://api.coingecko.com/api/v3/companies/public_treasury/{cfg['cg_id']}",
+        headers,
+    )
+    if not response:
+        return None
+    try:
+        for company in response.json().get("companies", []):
+            symbol = (company.get("symbol") or "").upper()
+            symbol = symbol.split(":")[-1].split(".")[0].strip()
+            if symbol == cfg["ticker"] and float(company["total_holdings"]) > 0:
+                return {"holdings": float(company["total_holdings"]), "date": None,
+                        "source": "CoinGecko (data de referinta necunoscuta)"}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        print("[Treasury] Raspuns CoinGecko neasteptat.")
+    return None
+
+
+def _tr_supply(asset: str) -> Optional[float]:
+    cg_id = TR_CONFIG[asset]["cg_id"]
+    headers = {"accept": "application/json"}
+    key = os.environ.get("COINGECKO_API_KEY", "").strip()
+    if key:
+        headers["x-cg-demo-api-key"] = key
+    response = _tr_fetch("https://api.coingecko.com/api/v3/coins/markets", headers,
+                      {"vs_currency": "usd", "ids": cg_id})
+    try:
+        return float(response.json()[0]["circulating_supply"]) if response else None
+    except (ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def _tr_read_cache() -> Dict:
+    try:
+        return json.loads(TR_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _tr_write_cache(data: Dict) -> None:
+    try:
+        temp = TR_CACHE.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(temp, TR_CACHE)
+    except OSError as exc:
+        print(f"[Treasury] Nu pot scrie cache-ul: {exc}")
+
+
+def _tr_age(iso_date: str) -> int:
+    return (date.today() - date.fromisoformat(iso_date)).days
+
+
+def get_treasury(asset: str, price: Optional[float] = None) -> Dict:
+    cfg = TR_CONFIG[asset]
+    cache = _tr_read_cache()
+    cached = cache.get(asset)
+    data = _tr_from_sec(asset)
+
+    if data and (not cached or data["date"] >= cached["date"]):
+        cache[asset] = {"holdings": data["holdings"], "date": data["date"]}
+        _tr_write_cache(cache)
+    elif data:  # SEC a intors ceva mai vechi decat ce stim deja
+        data = None
+
+    if data is None and cached and _tr_age(cached["date"]) <= TR_STALE_DAYS:
+        data = {**cached, "source": "Cache local SEC EDGAR"}
+    if data is None:
+        data = _tr_from_coingecko(asset)
+    if data is None and cached:
+        data = {**cached, "source": "Cache local SEC EDGAR"}
+
+    result = {
+        "company": cfg["company"], "ticker": cfg["ticker"], "cik": cfg["cik"],
+        "holdings": None, "holdings_value_musd": None, "pct_supply": None,
+        "date": None, "source": "Indisponibil",
+    }
+    if data is None:
+        return result
+
+    result.update(data)
+    if result["date"] and _tr_age(result["date"]) > TR_STALE_DAYS:
+        result["source"] += f" - VECHI ({_tr_age(result['date'])} zile)"
+    if price:
+        result["holdings_value_musd"] = round(result["holdings"] * price / 1e6, 1)
+    supply = _tr_supply(asset)
+    if supply:
+        result["pct_supply"] = round(result["holdings"] / supply * 100, 4)
     return result
+# === TREASURY LIVE END ===
 '''
 
 PUBLISH_GIT = r'''def publish_git(html: str) -> Optional[str]:
@@ -702,6 +918,34 @@ PUBLISH_GIT = r'''def publish_git(html: str) -> Optional[str]:
 '''
 
 
+def replace_treasury(source: str) -> str:
+    """Inlocuieste doar blocul de treasury, fara sa atinga codul din jur."""
+    start_tag = "# === TREASURY LIVE START ==="
+    end_tag = "# === TREASURY LIVE END ===\n"
+    if start_tag in source:
+        start = source.index(start_tag)
+        end = source.index(end_tag) + len(end_tag)
+    else:
+        node = next((n for n in ast.parse(source).body
+                     if isinstance(n, ast.FunctionDef) and n.name == "get_treasury"), None)
+        if node is None:
+            raise RuntimeError("Nu am gasit functia get_treasury().")
+        lines = source.splitlines(keepends=True)
+        start = len("".join(lines[:node.lineno - 1]))
+        end = len("".join(lines[:node.end_lineno]))
+    return source[:start] + GET_TREASURY + source[end:]
+
+
+def save(source: str, updated: str) -> None:
+    # Verificam sintaxa inainte de a atinge fisierul original.
+    ast.parse(updated, filename=str(TARGET))
+    if not BACKUP.exists():
+        BACKUP.write_text(source, encoding="utf-8")
+    temp = TARGET.with_suffix(TARGET.suffix + ".tmp")
+    temp.write_text(updated, encoding="utf-8")
+    os.replace(temp, TARGET)
+
+
 def main() -> int:
     if not TARGET.is_file():
         print(f"Nu gasesc {TARGET}.")
@@ -714,6 +958,12 @@ def main() -> int:
         return 1
 
     updated = source
+
+    # Daca v10.1 e deja aplicat, actualizam doar treasury.
+    if "analiza_btc_onchain.py - v10.1" in source or "def _load_local_env" in source:
+        save(source, replace_treasury(source))
+        print("Treasury actualizat. Backup:", BACKUP.name)
+        return 0
 
     # Secretul vechi era hardcodat. Pastreaza Discord, dar citeste webhook-ul din env.
     old_webhook = re.compile(
@@ -778,10 +1028,11 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "").strip()
         ("sec_recent_8k", SEC_RECENT_8K),
         ("sec_filing_text", SEC_FILING_TEXT),
         ("extract_reported_holdings", EXTRACT_HOLDINGS),
-        ("get_treasury", GET_TREASURY),
         ("publish_git", PUBLISH_GIT),
     ):
         updated = replace_function(updated, name, replacement)
+
+    updated = replace_treasury(updated)
 
     # Include zile ETF cu zero explicit in grafice; nu doar zilele cu valori nenule.
     updated = replace_once(
@@ -801,16 +1052,9 @@ WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "").strip()
         "Treasury foloseste ultima valoare oficiala disponibila, nu o valoare live.",
     )
 
-    # Verificam sintaxa inainte de a atinge fisierul original.
-    ast.parse(updated, filename=str(TARGET))
+    save(source, updated)
 
-    if not BACKUP.exists():
-        BACKUP.write_text(source, encoding="utf-8")
-    temp = TARGET.with_suffix(TARGET.suffix + ".tmp")
-    temp.write_text(updated, encoding="utf-8")
-    os.replace(temp, TARGET)
-
-    print("Patch aplicat cu succes: cryptoetf.py v10.1")
+    print("Patch aplicat cu succes: cryptoetf.py (cu treasury live)")
     print(f"Backup: {BACKUP.name}")
     print("Pastrate: DASHBOARD_TEMPLATE, SQLite, Discord sender, GitHub Pages API si remote/branch.")
     print("Schimbat: webhook-ul nu mai are fallback hardcodat; seteaza DISCORD_WEBHOOK in environment.")
