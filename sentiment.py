@@ -1,5 +1,9 @@
 """
-MARKET SENTIMENT ANALYZER v3.5
+MARKET SENTIMENT ANALYZER v3.6
+
+v3.6:
+- Raport: doar sectiunile alese, cu explicatii
+- Scorurile se calculeaza si se salveaza in SQLite, dar nu se afiseaza
 
 v3.5:
 - Raport compact
@@ -28,7 +32,7 @@ Variabile (mediu sau .env langa script):
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v3_5.py --test
+    python3 sentiment_v3_6.py --test
 """
 
 import asyncio
@@ -66,7 +70,7 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "3.5",
+    "version": "3.6",
     "ipo_window_days": 30,
     "fred_api_key": os.getenv("FRED_API_KEY") or "7bf70cdd18ef3af6add2e49be98bf021",
     "bls_contact_email": os.getenv("BLS_CONTACT_EMAIL", ""),
@@ -984,6 +988,74 @@ async def send_discord(session, report):
 
 
 # ============================================================
+# EXPLICATII
+# ============================================================
+
+def explain_dxy(change):
+    if change >= 0.005:
+        return "Dolarul creste puternic; presiune posibila pe actiuni si crypto."
+    if change > 0:
+        return "Dolarul creste usor; efect usor nefavorabil pentru activele riscante."
+    if change <= -0.005:
+        return "Dolarul scade puternic; context posibil favorabil activelor riscante."
+    if change < 0:
+        return "Dolarul scade usor; efect usor favorabil pentru activele riscante."
+    return "Dolarul este neschimbat."
+
+
+def explain_vix(value):
+    if value < 15:
+        return "Volatilitate asteptata redusa; piata este relativ calma."
+    if value <= 20:
+        return "Volatilitate asteptata moderata."
+    if value <= 30:
+        return "Volatilitate ridicata; investitorii sunt mai nervosi."
+    return "Volatilitate extrema; stres puternic in piata."
+
+
+def explain_us10y(delta):
+    if delta >= 0.05:
+        return "Dobanda pe 10 ani creste vizibil; presiune posibila pe activele riscante."
+    if delta <= -0.05:
+        return "Dobanda pe 10 ani scade vizibil; presiunea se poate reduce."
+    return "Variatie mica a dobanzii pe 10 ani."
+
+
+def explain_fear_greed(value):
+    label = get_sentiment_label(value)
+    if value <= 40:
+        return f"{label}: predomina frica. Singura, nu confirma un minim."
+    if value <= 59:
+        return f"{label}: sentiment echilibrat."
+    return f"{label}: predomina optimismul; atentie la supraincalzire."
+
+
+def explain_usdt(value):
+    if value >= 7:
+        return "Peste pragul de 7% din script; poate indica o pozitionare defensiva."
+    if value <= 3:
+        return "Sub pragul de 3% din script; singura nu dovedeste intrari de capital."
+    return "Intre pragurile de 3% si 7% din script."
+
+
+EVENT_NOTES = {
+    "EMPLOYMENT": "Locuri de munca si somaj; poate misca dolarul, dobanzile si bursa.",
+    "FOMC": "Fed anunta decizia de dobanda; conteaza si mesajul de la conferinta.",
+    "CPI": "Inflatia din SUA; surprizele pot schimba asteptarile privind dobanda.",
+}
+
+
+def explain_risk(risk):
+    if risk >= 50:
+        return "Eveniment major in cel mult 48 de ore."
+    if risk == 30:
+        return "Urmatorul eveniment major este in cel mult 7 zile."
+    if risk == 15:
+        return "Urmatorul eveniment major este in cel mult 14 zile."
+    return "Niciun eveniment urmarit in urmatoarele 14 zile."
+
+
+# ============================================================
 # RAPORT
 # ============================================================
 
@@ -1057,61 +1129,59 @@ def build_report(data, now):
     risk = calculate_event_risk(events, now)
 
     local_now = now.astimezone(BUCHAREST)
-    lines = [f"📊 MARKET SENTIMENT | {local_now:%d.%m.%Y %H:%M}", ""]
-    if valid:
-        lines.append(f"🌍 GLOBAL: {format_score(global_score)} - "
-                     f"{get_sentiment_label(global_score)}")
-    else:
-        lines.append(f"🌍 GLOBAL: N/A (date insuficiente: {quality:.0f}%)")
-    if valid and quality < 100:
-        lines.append(f"⚠️ Date disponibile: {quality:.0f}%")
-    lines.append(" | ".join(
-        f"{name}: " + ("N/A" if score is None else f"{score:.0f}")
-        + (" ⚠️" if 0 < coverage < 100 else "")
-        for name, (score, coverage) in components))
+    lines = [f"📊 MARKET SENTIMENT | {local_now:%d.%m.%Y %H:%M}"]
 
-    def line(label, value, template):
-        return f"{label}: " + ("N/A" if value is None else template.format(value))
+    def add(text, comment=None):
+        lines.append(text)
+        if comment:
+            lines.append(f"   ↳ {comment}")
 
-    # Data sesiunii apare doar daca difera intre cotatii
-    quotes = [q for q in (dxy, vix, us10y, spy, qqq) if q]
-    dates = {q["date"] for q in quotes}
+    # Data sesiunii apare in titlu daca este aceeasi la toate
+    macro = [q for q in (dxy, vix, us10y) if q]
+    dates = {q["date"] for q in macro}
 
-    def session_tag(item):
+    def tag(item):
         return f" [{item['date']:%d.%m}]" if len(dates) > 1 else ""
 
-    header = "🌐 MACRO"
+    header = "🌍 MACRO"
     if len(dates) == 1:
         header += f" (sesiune {next(iter(dates)):%d.%m})"
     lines += ["", header]
-    lines.append(
-        f"DXY: {dxy['price']:.2f} ({dxy['daily_change']*100:+.2f}%){session_tag(dxy)}"
-        if dxy else "DXY: N/A")
-    lines.append(f"VIX: {vix['price']:.2f} [{vix_zone}]{session_tag(vix)}"
-                 if vix else "VIX: N/A")
-    lines.append(f"US10Y: {us10y['price']:.2f}% ({delta:+.3f} pp){session_tag(us10y)}"
-                 if us10y else "US10Y: N/A")
-    job = data.get("unemployment")
-    lines.append(f"Somaj SUA: {job['value']:.1f}% [{job['period']}]"
-                 if job else "Somaj SUA: N/A")
+    if dxy:
+        add(f"DXY: {dxy['price']:.2f} ({dxy['daily_change']*100:+.2f}%){tag(dxy)}",
+            explain_dxy(dxy["daily_change"]))
+    else:
+        add("DXY: N/A")
+    if vix:
+        add(f"VIX: {vix['price']:.2f} [{vix_zone}]{tag(vix)}", explain_vix(vix["price"]))
+    else:
+        add("VIX: N/A")
+    if us10y:
+        add(f"US10Y: {us10y['price']:.2f}% ({delta:+.3f} pp){tag(us10y)}",
+            explain_us10y(delta))
+    else:
+        add("US10Y: N/A")
 
-    lines += ["", "📈 ACTIUNI", line("CNN F&G", cnn_fg, "{:.0f}/100")]
-    for label, item in (("S&P 500", spy), ("Nasdaq-100", qqq)):
-        change = item["weekly_change"] if item else None
-        lines.append(line(f"{label} (5 sesiuni)",
-                          None if change is None else change * 100, "{:+.2f}%")
-                     + (session_tag(item) if item else ""))
+    lines += ["", "📈 ACTIUNI"]
+    if cnn_fg is not None:
+        add(f"CNN F&G: {cnn_fg:.0f}/100", explain_fear_greed(cnn_fg))
+    else:
+        add("CNN F&G: N/A")
 
-    lines += ["", "₿ CRYPTO", line("Fear & Greed", crypto_fg, "{:.0f}/100")]
-    for label, price, change in (("BTC", btc_price, btc), ("ETH", eth_price, eth)):
-        price_text = "N/A" if price is None else f"${price:,.0f}"
-        change_text = "N/A" if change is None else f"{change * 100:+.2f}%"
-        lines.append(f"{label}: {price_text} | 7d: {change_text}")
-    lines.append("Dominanta: " + " | ".join(
-        line(label, value, "{:.2f}%")
-        for label, (value, _) in (("BTC", btc_dom), ("USDT", usdt_dom))))
-    lines.append(f"Altseason: {altseason['index']}/100 ({altseason['period']})"
-                 if altseason else "Altseason: N/A")
+    lines += ["", "₿ CRYPTO"]
+    if crypto_fg is not None:
+        add(f"Fear & Greed: {crypto_fg:.0f}/100", explain_fear_greed(crypto_fg))
+    else:
+        add("Fear & Greed: N/A")
+    if btc_dom[0] is not None:
+        add(f"Dominanta BTC: {btc_dom[0]:.2f}%",
+            "Ponderea BTC in capitalizarea crypto; directia cere comparatie in timp.")
+    else:
+        add("Dominanta BTC: N/A")
+    if usdt_dom[0] is not None:
+        add(f"Dominanta USDT: {usdt_dom[0]:.2f}%", explain_usdt(usdt_dom[0]))
+    else:
+        add("Dominanta USDT: N/A")
 
     lines += ["", "🗓️ CALENDAR SUA (ora Romaniei)"]
     shown = set()
@@ -1126,6 +1196,7 @@ def build_report(data, now):
         when = "azi" if days == 0 else "maine" if days == 1 else f"in {days} zile"
         lines.append(f"{local:%d.%m %H:%M} - {short} ({when})"
                      + (" ⚠️ data de rezerva" if event["fallback"] else ""))
+        lines.append(f"   ↳ {EVENT_NOTES[event['category']]}")
     if not events:
         lines.append("❌ Calendar indisponibil")
     elif calendar["status"] != "OK":
@@ -1133,6 +1204,8 @@ def build_report(data, now):
     if risk is not None:
         lines.append(f"Event Risk: {risk}/100"
                      + (" (incomplet)" if calendar["status"] != "OK" else ""))
+        lines.append(f"   ↳ {explain_risk(risk)} Arata apropierea, "
+                     "nu directia pietei.")
 
     # In raport raman doar semnalele HIGH si MEDIUM, fara explicatii
     signals = [s for s in interpret_market(
@@ -1141,7 +1214,8 @@ def build_report(data, now):
     if signals:
         icons = {"HIGH": "🔴", "MEDIUM": "🟡"}
         lines += ["", "🧠 SEMNALE"]
-        lines += [f"{icons[level]} {title}" for level, title, _ in signals]
+        for level, title, message in signals:
+            lines += [f"{icons[level]} {title}", f"   ↳ {message}"]
 
     ipos = data.get("ipos")
     lines += ["", f"🏦 IPO MAJORE ({CONFIG['ipo_window_days']} zile)"]
