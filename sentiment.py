@@ -1,5 +1,12 @@
 """
-MARKET SENTIMENT ANALYZER v3.9
+MARKET SENTIMENT ANALYZER v4.1
+
+v4.1:
+- Dominanta ETH in raport
+
+v4.0:
+- Discord: raport sub forma de card (embed)
+- --discord-test: trimite cardul fara a salva fisierul sau istoricul
 
 v3.9:
 - Emoji la titlurile sectiunilor si la comentarii
@@ -42,7 +49,7 @@ Variabile (mediu sau .env langa script):
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v3_9.py --test
+    python3 sentiment_v4_1.py --test
 """
 
 import asyncio
@@ -80,7 +87,7 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "3.9",
+    "version": "4.1",
     "ipo_window_days": 30,
     "fred_api_key": os.getenv("FRED_API_KEY") or "7bf70cdd18ef3af6add2e49be98bf021",
     "bls_contact_email": os.getenv("BLS_CONTACT_EMAIL", ""),
@@ -975,14 +982,59 @@ def split_message(report, limit=1900):
     return [c for c in chunks if c.strip()]
 
 
+def format_embed_line(title, line):
+    """Transforma un rand din raportul text in format pentru card."""
+    parts = re.split(r"\s{2,}", line.strip())
+    if "CALENDAR" in title and len(parts) >= 3 and re.match(r"\d\d\.\d\d ", parts[0]):
+        flag = " *" if parts[2].endswith(" *") else ""
+        return f"`{parts[0]}`  **{parts[1]}** · {parts[2].removesuffix(' *')}{flag}"
+    if any(key in title for key in ("MACRO", "SENTIMENT", "DOMINANTA")) and len(parts) >= 2:
+        extra = f"  ·  {' '.join(parts[2:])}" if len(parts) > 2 else ""
+        return f"{parts[0]}  **{parts[1]}**{extra}"
+    if "URMARIT" in title:
+        if line.startswith("🔸"):
+            return f"🔸 **{line[1:].strip()}**"
+        return line.strip()
+    return line
+
+
+def build_embed(report):
+    blocks = report.strip().split("\n\n")
+    header = blocks[0].splitlines()
+    fields = []
+    for block in blocks[1:]:
+        lines = block.splitlines()
+        title = lines[0]
+        body = [format_embed_line(title, x) for x in lines[1:] if set(x) != {"─"}]
+        fields.append({"name": title, "value": "\n".join(body) or "—",
+                       "inline": False})
+    return {"title": header[0], "description": header[1],
+            "color": 0x2F6FED, "fields": fields}
+
+
+def embed_fits(embed):
+    """Limitele Discord pentru un card."""
+    total = len(embed["title"]) + len(embed["description"])
+    for field in embed["fields"]:
+        if len(field["name"]) > 256 or len(field["value"]) > 1024:
+            return False
+        total += len(field["name"]) + len(field["value"])
+    return total <= 6000 and len(embed["fields"]) <= 25
+
+
 async def send_discord(session, report):
     if not CONFIG["discord_webhook"]:
         print("[INFO] Discord neconfigurat")
         return True
-    for chunk in split_message(report):
+    embed = build_embed(report)
+    if embed_fits(embed):
+        payloads = [{"embeds": [embed]}]
+    else:
+        payloads = [{"content": chunk} for chunk in split_message(report)]
+    for payload in payloads:
         try:
             async with session.post(
-                CONFIG["discord_webhook"], json={"content": f"```\n{chunk.rstrip()}\n```"},
+                CONFIG["discord_webhook"], json=payload,
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as response:
                 if response.status not in (200, 204):
@@ -1185,6 +1237,7 @@ def build_report(data, now):
 
     section("₿ DOMINANTA CRYPTO")
     for name, value, note in (("BTC", btc_dom[0], None),
+                              ("ETH", eth_dom[0], None),
                               ("USDT", usdt_dom[0],
                                note_usdt(usdt_dom[0])
                                if usdt_dom[0] is not None else None)):
@@ -1262,7 +1315,7 @@ def build_report(data, now):
 # MAIN
 # ============================================================
 
-async def main(test_mode=False):
+async def main(test_mode=False, discord_test=False):
     print(f"MARKET SENTIMENT ANALYZER v{CONFIG['version']}")
     for label, key in (("FRED_API_KEY", "fred_api_key"),
                        ("CMC_API_KEY (optional)", "cmc_api_key")):
@@ -1302,6 +1355,12 @@ async def main(test_mode=False):
         report, record = build_report(data, now)
         print("\n" + report)
 
+        if discord_test:
+            if not CONFIG["discord_webhook"]:
+                print("[ERROR] DISCORD_WEBHOOK lipseste")
+                return False
+            return await send_discord(session, report)
+
         if test_mode:
             print("\n[TEST] Fara fisier, SQLite sau Discord.")
             return True
@@ -1333,7 +1392,7 @@ async def main(test_mode=False):
 
 if __name__ == "__main__":
     try:
-        if not asyncio.run(main("--test" in sys.argv)):
+        if not asyncio.run(main("--test" in sys.argv, "--discord-test" in sys.argv)):
             raise SystemExit(1)
     except KeyboardInterrupt:
         print("\n[INFO] Intrerupt.")
