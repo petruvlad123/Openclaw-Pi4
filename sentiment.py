@@ -1,5 +1,10 @@
 """
-MARKET SENTIMENT ANALYZER v4.4
+MARKET SENTIMENT ANALYZER v4.5
+
+v4.5:
+- DE URMARIT, VIX: doar peste 30
+- DE URMARIT, US2Y / US10Y: doar la salt zilnic relativ de minim 5% / 10%
+- DE URMARIT, USDT: peste 7% (top istoric ~9%) sau sub 6% (suport 4%)
 
 v4.4:
 - US2Y si diferenta 10Y-2Y (FRED DGS2 / DGS10, aceeasi zi)
@@ -64,7 +69,7 @@ Variabile (mediu sau .env langa script):
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v4_4.py --test
+    python3 sentiment_v4_5.py --test
 """
 
 import asyncio
@@ -102,7 +107,15 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "4.4",
+    "version": "4.5",
+    "vix_alert": 30,
+    # variatie relativa a dobanzii fata de sesiunea anterioara, in %
+    "rate_jump_pct": 5,
+    "rate_big_jump_pct": 10,
+    "usdt_high": 7,
+    "usdt_top": 9,
+    "usdt_low": 6,
+    "usdt_support": 4,
     "yc_reset_days": 3,     # observatii consecutive >= 0 care inchid inversiunea
     "yc_history_start": "2000-01-01",
     "fg_alert_days": 14,    # zile calendaristice in extrema (21 = 3 saptamani)
@@ -1305,28 +1318,35 @@ def note_dxy(change):
 
 
 def note_vix(value):
-    if value >= 30:
-        return "Stres puternic in piata"
-    if value > 20:
-        return "Piata e nervoasa"
-    if value < 12:
-        return "Calm neobisnuit: risc de complacere"
+    if value > CONFIG["vix_alert"]:
+        return f"VIX peste {CONFIG['vix_alert']}: istoric e zona de oportunitate"
     return None
 
 
-def note_us10y(delta):
-    if delta >= 0.05:
-        return "Salt al dobanzii: presiune pe activele riscante"
-    if delta <= -0.05:
-        return "Dobanda scade vizibil: presiunea se reduce"
-    return None
+def rate_change_pct(current, delta):
+    """Variatia relativa: de la 4.00% la 4.20% inseamna +5%."""
+    previous = current - delta
+    if previous <= 0:
+        return None
+    return round(delta / previous * 100, 2)
+
+
+def note_rate(current, delta):
+    change = rate_change_pct(current, delta)
+    if change is None or abs(change) < CONFIG["rate_jump_pct"]:
+        return None
+    size = ("Salt major" if abs(change) >= CONFIG["rate_big_jump_pct"] else "Salt")
+    direction = "in sus" if change > 0 else "in jos"
+    return f"{size} {direction}: {change:+.1f}%, acum {current:.2f}%"
 
 
 def note_usdt(value):
-    if value >= 7:
-        return "Peste 7%: posibila pozitionare defensiva"
-    if value <= 3:
-        return "Sub 3%: singura nu dovedeste intrari de capital"
+    if value > CONFIG["usdt_high"]:
+        return (f"Acum {value:.2f}%. Zona istorica de top: "
+                f"aproximativ {CONFIG['usdt_top']}%")
+    if value < CONFIG["usdt_low"]:
+        return (f"Zona de suport importanta: {CONFIG['usdt_support']}%. "
+                f"Acum suntem la {value:.2f}%")
     return None
 
 
@@ -1466,7 +1486,7 @@ def build_report(data, now):
         row("VIX", "N/A")
     if us10y:
         row("US10Y", f"{us10y['price']:.2f}%",
-            f"{delta:+.3f} pp{tag(us10y)}", note_us10y(delta))
+            f"{delta:+.3f} pp{tag(us10y)}", note_rate(us10y["price"], delta))
     else:
         row("US10Y", "N/A")
 
@@ -1477,7 +1497,8 @@ def build_report(data, now):
         row("10Y-2Y", "N/A")
     else:
         row("US2Y", f"{curve['us2y']:.2f}%",
-            f"{curve['us2y_delta']:+.2f} pp [{curve['date']:%d.%m}]")
+            f"{curve['us2y_delta']:+.2f} pp [{curve['date']:%d.%m}]",
+            note_rate(curve["us2y"], curve["us2y_delta"]))
         inversion = curve["inversion"]
         if inversion is None:
             row("10Y-2Y", f"{curve['spread']:+.2f} pp", "fara inversiune")
@@ -1550,6 +1571,10 @@ def build_report(data, now):
 
     gated = {"EQUITY CAPITULATION WATCH": long_fear(cnn_streaks),
              "CRYPTO FEAR WITH POSITIVE BTC MOMENTUM": long_fear(crypto_streaks)}
+    # Presiune macro: doar daca US10Y are si el un salt dupa regula noua
+    jump = rate_change_pct(us10y["price"], delta) if us10y else None
+    gated["MACRO PRESSURE"] = (jump is not None
+                               and jump >= CONFIG["rate_jump_pct"])
     notes += [(title, message) for level, title, message in interpret_market(
         vix, cnn_fg, crypto_fg, dxy, us10y, spy, qqq,
         btc, eth, usdt_dom[0], altseason)
