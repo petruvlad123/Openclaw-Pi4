@@ -11,6 +11,8 @@ import os
 import re
 import json
 import base64
+import shutil
+import subprocess
 import time
 import sqlite3
 import warnings
@@ -1283,6 +1285,104 @@ def publish_github(html: str) -> Optional[str]:
     return url
 
 
+def _pages_url(remote: str) -> Optional[str]:
+    override = os.environ.get("DASHBOARD_URL", "").strip()
+    if override:
+        return override
+    match = re.search(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?/?$", remote)
+    if not match:
+        return None
+    owner, name = match.group(1), match.group(2)
+    if name.lower() == f"{owner.lower()}.github.io":
+        return f"https://{owner}.github.io/"
+    return f"https://{owner}.github.io/{name}/"
+
+
+def _git(args: List[str], cwd: Optional[str] = None, timeout: int = 90):
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault(
+        "GIT_SSH_COMMAND",
+        "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+    )
+    return subprocess.run(
+        ["git"] + args, cwd=cwd, env=env, timeout=timeout,
+        capture_output=True, text=True,
+    )
+
+
+def publish_git(html: str) -> Optional[str]:
+    """Publica dashboard-ul pe GitHub Pages prin git peste SSH."""
+    if shutil.which("git") is None:
+        print("[Git] git nu este instalat; omit publicarea.")
+        return None
+
+    remote = os.environ.get("GIT_REMOTE", "git@github.com:petruvlad123/Dashbord-.git")
+    branch = os.environ.get("GITHUB_BRANCH", "main")
+    repo_dir = os.environ.get(
+        "GIT_DASHBOARD_DIR", os.path.join(BASE_DIR, "dashboard_repo")
+    )
+    file_name = os.environ.get("GITHUB_FILE", "index.html")
+
+    try:
+        if not os.path.isdir(os.path.join(repo_dir, ".git")):
+            if os.path.exists(repo_dir):
+                shutil.rmtree(repo_dir)
+            result = _git(["clone", "--branch", branch, remote, repo_dir], timeout=180)
+            if result.returncode != 0:
+                print(f"[Git] Clone esuat: {result.stderr.strip()[:300]}")
+                return None
+        else:
+            result = _git(["fetch", "origin", branch], cwd=repo_dir)
+            if result.returncode != 0:
+                print(f"[Git] Fetch esuat: {result.stderr.strip()[:300]}")
+                return None
+            _git(["reset", "--hard", f"origin/{branch}"], cwd=repo_dir)
+
+        with open(os.path.join(repo_dir, file_name), "w", encoding="utf-8") as fh:
+            fh.write(html)
+        # Pages: fara procesare Jekyll
+        open(os.path.join(repo_dir, ".nojekyll"), "a").close()
+
+        _git(["add", file_name, ".nojekyll"], cwd=repo_dir)
+        if _git(["diff", "--cached", "--quiet"], cwd=repo_dir).returncode == 0:
+            print("[Git] Nicio schimbare de publicat.")
+            return _pages_url(remote)
+
+        message = f"Update dashboard {datetime.now(BUCHAREST):%Y-%m-%d %H:%M}"
+        result = _git(
+            ["-c", "user.name=CryptoReportBot",
+             "-c", "user.email=bot@users.noreply.github.com",
+             "commit", "-m", message],
+            cwd=repo_dir,
+        )
+        if result.returncode != 0:
+            print(f"[Git] Commit esuat: {result.stderr.strip()[:300]}")
+            return None
+
+        result = _git(["push", "origin", branch], cwd=repo_dir, timeout=120)
+        if result.returncode != 0:
+            print(f"[Git] Push esuat: {result.stderr.strip()[:300]}")
+            return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[Git] Eroare: {type(exc).__name__}: {exc}")
+        return None
+
+    url = _pages_url(remote)
+    print(f"[Git] Dashboard publicat: {url or 'OK'}")
+    return url
+
+
+def publish_dashboard(html: str) -> Optional[str]:
+    """Git/SSH mai intai; daca esueaza si exista token, API-ul GitHub."""
+    url = publish_git(html)
+    if url:
+        return url
+    if os.environ.get("GITHUB_TOKEN") and os.environ.get("GITHUB_REPO"):
+        return publish_github(html)
+    return None
+
+
 # ==================== DISCORD (rezumat scurt + link) ====================
 
 def fmt_usd_m(value, dec=1):
@@ -1441,7 +1541,7 @@ def main():
     local = save_dashboard_local(html)
     if local:
         print(f"[Dashboard] Salvat local: {local}")
-    url = publish_github(html)
+    url = publish_dashboard(html)
 
     send_discord_summary(results, url)
 
