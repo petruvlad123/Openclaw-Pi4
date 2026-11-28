@@ -1,5 +1,9 @@
 """
-MARKET SENTIMENT ANALYZER v3.4
+MARKET SENTIMENT ANALYZER v3.5
+
+v3.5:
+- Raport compact
+- IPO: doar cele neevaluate inca, cu data in urmatoarele 30 de zile
 
 v3.4:
 - Calendar CPI / Employment: API oficial FRED (cheie gratuita)
@@ -24,7 +28,7 @@ Variabile (mediu sau .env langa script):
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v3_4.py --test
+    python3 sentiment_v3_5.py --test
 """
 
 import asyncio
@@ -62,7 +66,8 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "3.4",
+    "version": "3.5",
+    "ipo_window_days": 30,
     "fred_api_key": os.getenv("FRED_API_KEY") or "7bf70cdd18ef3af6add2e49be98bf021",
     "bls_contact_email": os.getenv("BLS_CONTACT_EMAIL", ""),
     "output_dir": os.getenv("SENTIMENT_OUTPUT_DIR", "/home/pi/productie/raport_sentiment/"),
@@ -721,6 +726,21 @@ def format_countdown(event, now):
 # IPO
 # ============================================================
 
+def upcoming_ipos(ipos, today):
+    """Doar IPO-uri viitoare (azi + 30 zile). Fara data = excluse."""
+    result = []
+    for ipo in ipos:
+        if ipo["section"] == "priced":
+            continue
+        try:
+            day = datetime.strptime(ipo["date"], "%m/%d/%Y").date()
+        except (ValueError, TypeError):
+            continue
+        if 0 <= (day - today).days <= CONFIG["ipo_window_days"]:
+            result.append({**ipo, "day": day})
+    return sorted(result, key=lambda item: item["day"])
+
+
 def extract_ipo_rows(data):
     """Returneaza None daca structura nu e recunoscuta."""
     raw = data.get("data") if isinstance(data, dict) else None
@@ -1036,122 +1056,108 @@ def build_report(data, now):
     events = upcoming(calendar["events"], now)
     risk = calculate_event_risk(events, now)
 
-    separator = "=" * 40
-    lines = [
-        f"📊 MARKET SENTIMENT ANALYZER v{CONFIG['version']}",
-        f"🕒 {now.astimezone(BUCHAREST):%Y-%m-%d %H:%M} (Romania)",
-        separator,
-        f"🌍 GLOBAL: {format_score(global_score)}",
-        f"Status: {'VALID' if valid else 'INSUFFICIENT DATA'} | "
-        f"Data Quality: {quality:.1f}%",
-        f"Sentiment: {get_sentiment_label(global_score) if valid else 'UNAVAILABLE'}",
-        "", "📊 COMPONENTE",
-    ]
-    for name, (score, coverage) in components:
-        note = " ⚠️ PARTIAL" if 0 < coverage < 100 else ""
-        lines.append(f"{name}: {format_score(score)} (acoperire {coverage}%){note}")
-
-    def quote(label, item, text):
-        if not item:
-            return f"{label}: N/A"
-        return f"{label}: {text(item)} [sesiune {item['date']:%d.%m}]"
-
-    def weekly(item):
-        change = item["weekly_change"]
-        return "N/A" if change is None else f"{change * 100:+.2f}% / 5 sesiuni"
-
-    lines += [
-        "", "🌐 MACRO",
-        quote("💵 DXY", dxy, lambda i: f"{i['price']:.2f} ({i['daily_change']*100:+.2f}%)"),
-        quote("⚡ VIX", vix, lambda i: f"{i['price']:.2f} [{vix_zone}]"),
-        quote("📉 US10Y", us10y, lambda i: f"{i['price']:.2f}% ({delta:+.3f} pp)"),
-    ]
-    job = data.get("unemployment")
-    if job:
-        change = ("" if job["previous"] is None else
-                  f" (luna anterioara {job['previous']:.1f}%, "
-                  f"{job['value'] - job['previous']:+.1f} pp)")
-        lines.append(f"👷 US Unemployment: {job['value']:.1f}% [{job['period']}]{change}")
+    local_now = now.astimezone(BUCHAREST)
+    lines = [f"📊 MARKET SENTIMENT | {local_now:%d.%m.%Y %H:%M}", ""]
+    if valid:
+        lines.append(f"🌍 GLOBAL: {format_score(global_score)} - "
+                     f"{get_sentiment_label(global_score)}")
     else:
-        lines.append("👷 US Unemployment: N/A")
+        lines.append(f"🌍 GLOBAL: N/A (date insuficiente: {quality:.0f}%)")
+    if valid and quality < 100:
+        lines.append(f"⚠️ Date disponibile: {quality:.0f}%")
+    lines.append(" | ".join(
+        f"{name}: " + ("N/A" if score is None else f"{score:.0f}")
+        + (" ⚠️" if 0 < coverage < 100 else "")
+        for name, (score, coverage) in components))
 
-    lines += [
-        "", "📈 ACTIUNI",
-        f"CNN F&G: {format_score(cnn_fg)}",
-        quote("S&P 500 (SPY)", spy, weekly),
-        quote("Nasdaq-100 (QQQ)", qqq, weekly),
-        "", "₿ CRYPTO",
-        (f"Crypto F&G: {crypto_fg:.1f}/100 [{fg_source}]"
-         if crypto_fg is not None else "Crypto F&G: N/A"),
-    ]
+    def line(label, value, template):
+        return f"{label}: " + ("N/A" if value is None else template.format(value))
+
+    # Data sesiunii apare doar daca difera intre cotatii
+    quotes = [q for q in (dxy, vix, us10y, spy, qqq) if q]
+    dates = {q["date"] for q in quotes}
+
+    def session_tag(item):
+        return f" [{item['date']:%d.%m}]" if len(dates) > 1 else ""
+
+    header = "🌐 MACRO"
+    if len(dates) == 1:
+        header += f" (sesiune {next(iter(dates)):%d.%m})"
+    lines += ["", header]
+    lines.append(
+        f"DXY: {dxy['price']:.2f} ({dxy['daily_change']*100:+.2f}%){session_tag(dxy)}"
+        if dxy else "DXY: N/A")
+    lines.append(f"VIX: {vix['price']:.2f} [{vix_zone}]{session_tag(vix)}"
+                 if vix else "VIX: N/A")
+    lines.append(f"US10Y: {us10y['price']:.2f}% ({delta:+.3f} pp){session_tag(us10y)}"
+                 if us10y else "US10Y: N/A")
+    job = data.get("unemployment")
+    lines.append(f"Somaj SUA: {job['value']:.1f}% [{job['period']}]"
+                 if job else "Somaj SUA: N/A")
+
+    lines += ["", "📈 ACTIUNI", line("CNN F&G", cnn_fg, "{:.0f}/100")]
+    for label, item in (("S&P 500", spy), ("Nasdaq-100", qqq)):
+        change = item["weekly_change"] if item else None
+        lines.append(line(f"{label} (5 sesiuni)",
+                          None if change is None else change * 100, "{:+.2f}%")
+                     + (session_tag(item) if item else ""))
+
+    lines += ["", "₿ CRYPTO", line("Fear & Greed", crypto_fg, "{:.0f}/100")]
     for label, price, change in (("BTC", btc_price, btc), ("ETH", eth_price, eth)):
-        price_text = "N/A" if price is None else f"${price:,.2f}"
+        price_text = "N/A" if price is None else f"${price:,.0f}"
         change_text = "N/A" if change is None else f"{change * 100:+.2f}%"
         lines.append(f"{label}: {price_text} | 7d: {change_text}")
-    for label, (value, source) in (("BTC", btc_dom), ("ETH", eth_dom), ("USDT", usdt_dom)):
-        lines.append(f"{label} Dominance: "
-                     + (f"{value:.2f}% [{source}]" if value is not None else "N/A"))
-    lines.append(
-        f"Altseason: {altseason['label']} ({altseason['index']}/100, {altseason['period']})"
-        if altseason else "Altseason: N/A")
+    lines.append("Dominanta: " + " | ".join(
+        line(label, value, "{:.2f}%")
+        for label, (value, _) in (("BTC", btc_dom), ("USDT", usdt_dom))))
+    lines.append(f"Altseason: {altseason['index']}/100 ({altseason['period']})"
+                 if altseason else "Altseason: N/A")
 
-    lines += ["", separator, "🇺🇸 CALENDAR MACRO"]
-    if risk is None:
-        lines.append("Event Risk: N/A")
-    else:
-        suffix = " ⚠️ INCOMPLET" if calendar["status"] != "OK" else ""
-        lines.append(f"Event Risk: {risk}/100{suffix}")
-    lines.append(f"Calendar: {calendar['status']}")
-    if calendar["missing"]:
-        lines.append("Fara date live apropiate: " + ", ".join(calendar["missing"]))
-    if not events:
-        lines.append("❌ Nu se poate trage o concluzie despre evenimente.")
-
-    # Urmatorul eveniment din fiecare categorie, cronologic
+    lines += ["", "🗓️ CALENDAR SUA (ora Romaniei)"]
     shown = set()
     for event in events:
         if event["category"] in shown:
             continue
         shown.add(event["category"])
         local = event["datetime"].astimezone(BUCHAREST)
-        lines += [
-            "", f"📌 {event['title']}",
-            f"📅 {local:%d.%m.%Y %H:%M} (Romania) | peste {format_countdown(event, now)}",
-            f"📡 {event['source']}" + (" ⚠️" if event["fallback"] else ""),
-        ]
+        short = {"CPI": "CPI", "EMPLOYMENT": "NFP + somaj",
+                 "FOMC": "Decizie FOMC"}[event["category"]]
+        days = (local.date() - local_now.date()).days
+        when = "azi" if days == 0 else "maine" if days == 1 else f"in {days} zile"
+        lines.append(f"{local:%d.%m %H:%M} - {short} ({when})"
+                     + (" ⚠️ data de rezerva" if event["fallback"] else ""))
+    if not events:
+        lines.append("❌ Calendar indisponibil")
+    elif calendar["status"] != "OK":
+        lines.append("⚠️ Calendar incomplet: " + ", ".join(calendar["missing"]))
+    if risk is not None:
+        lines.append(f"Event Risk: {risk}/100"
+                     + (" (incomplet)" if calendar["status"] != "OK" else ""))
 
-    signals = interpret_market(
+    # In raport raman doar semnalele HIGH si MEDIUM, fara explicatii
+    signals = [s for s in interpret_market(
         vix, cnn_fg, crypto_fg, dxy, us10y, spy, qqq,
-        btc, eth, usdt_dom[0], altseason)
-    lines += ["", separator, "🧠 INTERPRETARE"]
-    icons = {"HIGH": "🔴", "MEDIUM": "🟡", "LOW": "🟢"}
-    for level, title, message in signals:
-        lines += [f"{icons[level]} {level} | {title}", f"   {message}"]
-    if not signals:
-        lines.append("Niciun semnal notabil.")
+        btc, eth, usdt_dom[0], altseason) if s[0] != "LOW"]
+    if signals:
+        icons = {"HIGH": "🔴", "MEDIUM": "🟡"}
+        lines += ["", "🧠 SEMNALE"]
+        lines += [f"{icons[level]} {title}" for level, title, _ in signals]
 
     ipos = data.get("ipos")
-    lines += ["", separator, "🏦 IPO MONITOR"]
+    lines += ["", f"🏦 IPO MAJORE ({CONFIG['ipo_window_days']} zile)"]
     if ipos is None:
-        lines.append("❌ Sursa indisponibila - nu stim daca exista IPO-uri.")
-    elif not ipos:
-        lines.append("ℹ️ Niciun IPO eligibil in raspunsul Nasdaq.")
-    for ipo in ipos or []:
-        tag = ("DIRECT LISTING / SPIN-OFF" if ipo["direct"]
-               else "MEGA-CAP CANDIDATE" if ipo["mega"] else "MAJOR IPO")
-        lines += [
-            f"🚀 {tag}: {ipo['company']}",
-            f"{ipo['ticker']} | {ipo['exchange']} | {ipo['section']} | {ipo['date']}",
-            (f"Deal: ${ipo['deal']:.2f}B | valoare ilustrativa "
-             f"${ipo['low']:.0f}B-${ipo['high']:.0f}B (NU e evaluare confirmata)"
-             if ipo["deal"] > 0 else "Deal: N/A"),
-        ]
+        lines.append("❌ Sursa indisponibila")
+    else:
+        future = upcoming_ipos(ipos, now.astimezone(ET).date())
+        for ipo in future:
+            deal = f" | ${ipo['deal']:.2f}B" if ipo["deal"] > 0 else ""
+            lines.append(f"{ipo['day']:%d.%m} - {ipo['company']} ({ipo['ticker']}){deal}")
+        if not future:
+            lines.append("—")
 
-    lines += ["", separator, "🔍 ERORI SURSE"]
-    lines += [f"❌ {name}: {reason}" for name, reason in sorted(ERRORS.items())]
-    if not ERRORS:
-        lines.append("✅ Nicio eroare de cerere sau parsare inregistrata.")
-    lines.append("END OF REPORT")
+    if ERRORS:
+        lines += ["", "🔍 ERORI SURSE"]
+        lines += [f"❌ {name}: {reason}" for name, reason in sorted(ERRORS.items())]
 
     record = {
         "report_date": f"{now.astimezone(BUCHAREST):%Y-%m-%d}",
