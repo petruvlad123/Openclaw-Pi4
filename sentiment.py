@@ -1,5 +1,9 @@
 """
-MARKET SENTIMENT ANALYZER v4.1
+MARKET SENTIMENT ANALYZER v4.2
+
+v4.2:
+- Card Discord: calendarul are acelasi stil ca restul sectiunilor
+- Nota despre datele de rezerva apare doar daca un rand afisat le foloseste
 
 v4.1:
 - Dominanta ETH in raport
@@ -49,7 +53,7 @@ Variabile (mediu sau .env langa script):
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v4_1.py --test
+    python3 sentiment_v4_2.py --test
 """
 
 import asyncio
@@ -87,7 +91,7 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "4.1",
+    "version": "4.2",
     "ipo_window_days": 30,
     "fred_api_key": os.getenv("FRED_API_KEY") or "7bf70cdd18ef3af6add2e49be98bf021",
     "bls_contact_email": os.getenv("BLS_CONTACT_EMAIL", ""),
@@ -986,8 +990,10 @@ def format_embed_line(title, line):
     """Transforma un rand din raportul text in format pentru card."""
     parts = re.split(r"\s{2,}", line.strip())
     if "CALENDAR" in title and len(parts) >= 3 and re.match(r"\d\d\.\d\d ", parts[0]):
-        flag = " *" if parts[2].endswith(" *") else ""
-        return f"`{parts[0]}`  **{parts[1]}** · {parts[2].removesuffix(' *')}{flag}"
+        flag = " \\*" if parts[2].endswith(" *") else ""
+        return f"{parts[1]}  **{parts[0]}**  ·  {parts[2].removesuffix(' *')}{flag}"
+    if "CALENDAR" in title and line.startswith("* "):
+        return "\\" + line  # altfel Discord o afiseaza ca lista cu punct
     if any(key in title for key in ("MACRO", "SENTIMENT", "DOMINANTA")) and len(parts) >= 2:
         extra = f"  ·  {' '.join(parts[2:])}" if len(parts) > 2 else ""
         return f"{parts[0]}  **{parts[1]}**{extra}"
@@ -1258,7 +1264,11 @@ def build_report(data, now):
         if (event["datetime"] - now).total_seconds() <= 48 * 3600:
             notes.append((names[event["category"]],
                           "In cel mult 48h: posibila volatilitate ridicata"))
-    if any(e["fallback"] for e in events):
+    # primul eveniment din fiecare categorie este cel afisat
+    first = {}
+    for event in events:
+        first.setdefault(event["category"], event)
+    if any(e["fallback"] for e in first.values()):
         lines.append("* include date de rezerva")
     if not events:
         lines.append("Calendar indisponibil")
