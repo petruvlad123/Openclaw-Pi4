@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-analiza_btc_onchain.py - v9.1
+analiza_btc_onchain.py - v10.0
 Raport BTC + ETH: ETF flows, market volume proxy si corporate treasury.
+Genereaza dashboard HTML, il publica pe GitHub Pages si trimite rezumat pe Discord.
 SQLite local, creare automata, scrieri conditionale pentru microSD.
 """
 
 import os
 import re
+import json
+import base64
+import shutil
+import subprocess
 import time
 import sqlite3
 import warnings
@@ -204,7 +209,7 @@ def save_etf_history(asset: str, rows: List[Dict]) -> int:
     return changed
 
 
-def load_etf_history(asset: str, days: int = 800) -> List[Dict]:
+def load_etf_history(asset: str, days: int = 5000) -> List[Dict]:
     with db_connect() as conn:
         rows = conn.execute("""
             SELECT flow_date,ticker,flow_musd
@@ -454,7 +459,7 @@ def summarize_flows(rows: List[Dict]) -> Dict:
         if any(abs(v) > 0.01 for v in r.get("flows", {}).values())
     ]
     if not trading:
-        return {"error": "Nu exista sesiuni ETF cu fluxuri nenule"}
+        return {"error": "Nu exista zile ETF cu fluxuri nenule"}
 
     latest_date = pd.to_datetime(trading[-1]["date"])
     periods = {
@@ -485,6 +490,8 @@ def summarize_flows(rows: List[Dict]) -> Dict:
         output[key] = {
             "total": round(total, 1),
             "sessions": len(period_rows),
+            "start": pd.to_datetime(period_rows[0]["date"]).strftime("%Y-%m-%d"),
+            "end": pd.to_datetime(period_rows[-1]["date"]).strftime("%Y-%m-%d"),
             "buyer": buyers[0] if buyers else None,
             "seller": sellers[0] if sellers else None,
         }
@@ -815,7 +822,7 @@ def build_report(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) -
     if etf.get("error"):
         lines.append(f"Date indisponibile: {etf['error']}")
     else:
-        lines.append(f"Ultima sesiune  {fmt_money_m(etf.get('total_net_musd'))}")
+        lines.append(f"Ultima zi  {fmt_money_m(etf.get('total_net_musd'))}")
         lines.append(f"Data  {fmt_date(etf.get('date'))}")
         lines.append(
             f"Intrari / iesiri  {etf.get('n_positive', 0)} / {etf.get('n_negative', 0)} ETF-uri"
@@ -826,7 +833,7 @@ def build_report(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) -
                 item = summary.get(key)
                 if item:
                     lines.append(
-                        f"{label}  {fmt_money_m(item['total'])}  ({item['sessions']} sesiuni)"
+                        f"{label}  {fmt_money_m(item['total'])}  ({item['sessions']} zile)"
                     )
 
             lines.extend(["", "🏆 TOP ETF"])
@@ -891,14 +898,563 @@ def build_report(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) -
     return "\n".join(lines)
 
 
-# ==================== DISCORD EMBED ====================
+# ==================== DASHBOARD (HTML) ====================
+
+DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Crypto Dashboard</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📊</text></svg>">
+<style>
+:root{--bg:#0b0f17;--card:#131a26;--card2:#1a2331;--bd:#223049;--tx:#e8edf5;--mut:#8a97ab;--pos:#22c55e;--neg:#ef4444;--acc:#f7931a;--warn:#f59e0b}
+@media (prefers-color-scheme: light){:root{--bg:#f3f5f9;--card:#ffffff;--card2:#eef2f8;--bd:#dfe5ef;--tx:#101828;--mut:#5b6678}}
+body[data-asset=ETH]{--acc:#627eea}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+padding:env(safe-area-inset-top,0) env(safe-area-inset-right,0) env(safe-area-inset-bottom,0) env(safe-area-inset-left,0)}
+.wrap{max-width:920px;margin:0 auto;padding:16px 14px 40px}
+header{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+h1{font-size:18px;margin:0;letter-spacing:.3px}
+.upd{font-size:12px;color:var(--mut);text-align:right}
+.tabs{display:flex;gap:8px;margin-bottom:14px}
+.tab{flex:1;padding:11px;border-radius:12px;border:1px solid var(--bd);background:var(--card);color:var(--mut);font-weight:700;font-size:14px;cursor:pointer}
+.tab.on{color:#fff;background:var(--acc);border-color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:16px;margin-bottom:12px}
+.hero{display:flex;justify-content:space-between;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.lbl{font-size:11px;letter-spacing:.8px;color:var(--mut);text-transform:uppercase;font-weight:600}
+.price{font-size:38px;font-weight:800;letter-spacing:-.5px;margin-top:4px}
+.badge{font-size:11px;font-weight:700;padding:5px 10px;border-radius:999px;border:1px solid currentColor}
+.badge.live{color:var(--pos)}.badge.warn{color:var(--warn)}.badge.bad{color:var(--neg)}
+h2{font-size:13px;letter-spacing:.8px;text-transform:uppercase;color:var(--mut);margin:20px 2px 10px}
+.g4{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media(min-width:700px){.g4{grid-template-columns:repeat(4,1fr)}}
+.stat{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:14px}
+.stat .val{font-size:26px;font-weight:800;margin:6px 0 4px;letter-spacing:-.3px}
+.sub{font-size:12px;color:var(--mut)}
+.pos{color:var(--pos)}.neg{color:var(--neg)}
+svg.chart{width:100%;height:auto;display:block}
+.bar-pos{fill:var(--pos)}.bar-neg{fill:var(--neg)}
+.zero{stroke:var(--bd);stroke-width:1}
+.cum{fill:none;stroke:var(--acc);stroke-width:2.5;stroke-linejoin:round}
+.seg{display:flex;gap:6px;margin-bottom:12px}
+.seg button{flex:1;padding:8px 4px;border-radius:10px;border:1px solid var(--bd);background:var(--card2);color:var(--mut);font-weight:700;font-size:13px;cursor:pointer}
+.seg button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.area{opacity:.12}
+.axis{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);margin-top:6px}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--mut);margin-top:8px;flex-wrap:wrap}
+.dot{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:5px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{font-size:11px;letter-spacing:.7px;text-transform:uppercase;color:var(--mut);text-align:right;padding:6px 4px;font-weight:600}
+th:first-child,td:first-child{text-align:left}
+td{padding:10px 4px;border-top:1px solid var(--bd);text-align:right;font-variant-numeric:tabular-nums}
+td small{display:block;color:var(--mut);font-size:11px}
+.hrow{display:grid;grid-template-columns:78px 1fr 84px;align-items:center;gap:8px;padding:6px 0;font-size:13px}
+.hrow .t{font-weight:700}
+.track{height:10px;background:var(--card2);border-radius:6px;position:relative;overflow:hidden}
+.fill{position:absolute;top:0;bottom:0;border-radius:6px}
+.hrow .v{text-align:right;font-variant-numeric:tabular-nums}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--bd);font-size:14px}
+.kv:first-child{border-top:0}
+.kv span:first-child{color:var(--mut)}
+.kv span:last-child{font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.note{background:var(--card2);border-left:3px solid var(--warn);border-radius:8px;padding:10px 12px;font-size:13px;margin-bottom:8px;color:var(--mut)}
+footer{margin-top:22px;font-size:12px;color:var(--mut);text-align:center}
+</style>
+</head>
+<body data-asset="BTC">
+<div class="wrap">
+  <header>
+    <h1>📊 Crypto Dashboard</h1>
+    <div class="upd" id="upd"></div>
+  </header>
+  <div class="tabs" id="tabs"></div>
+  <div id="app"></div>
+  <footer>Date educative. Nu constituie sfaturi financiare.</footer>
+</div>
+<script>
+const D = __DATA__;
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const cls = v => v > 0 ? "pos" : v < 0 ? "neg" : "";
+const usd = (m, dec = 1) => {
+  if (m == null) return "N/A";
+  const s = m > 0 ? "+" : m < 0 ? "-" : "";
+  const a = Math.abs(m);
+  if (a >= 1000) return `${s}$${(a / 1000).toFixed(2)}B`;
+  return `${s}$${a.toLocaleString("en-US", {minimumFractionDigits: dec, maximumFractionDigits: dec})}M`;
+};
+const num = n => n == null ? "N/A" : Math.round(n).toLocaleString("en-US");
+const dt = s => { if (!s) return "N/A"; const p = String(s).slice(0, 10).split("-"); return p.length === 3 ? `${p[2]}.${p[1]}.${p[0]}` : s; };
+
+function span(a, b) {
+  const d = Math.round((new Date(b) - new Date(a)) / 86400000) + 1;
+  const pl = (n, o, m) => n === 1 ? `1 ${o}` : `${n} ${m}`;
+  if (d <= 10) return pl(d, "zi", "zile");
+  if (d < 60) return pl(Math.round(d / 7), "saptamana", "saptamani");
+  if (d < 400) return pl(Math.round(d / 30.4), "luna", "luni");
+  return pl(Math.round(d / 365), "an", "ani");
+}
+
+function dailyChart(bars) {
+  if (!bars.length) return "<div class='sub'>Fara date.</div>";
+  const W = 640, H = 220, p = 8, n = bars.length;
+  const vals = bars.map(x => x.v);
+  const mx = Math.max(0, ...vals), mn = Math.min(0, ...vals), rng = (mx - mn) || 1;
+  const y = v => p + (mx - v) / rng * (H - 2 * p);
+  const bw = (W - 2 * p) / n;
+  const gap = n > 40 ? 1 : 2;
+  const rects = bars.map((x, i) => {
+    const y0 = y(0), y1 = y(x.v);
+    return `<rect x="${(p + i * bw + gap / 2).toFixed(1)}" y="${Math.min(y0, y1).toFixed(1)}" width="${Math.max(1, bw - gap).toFixed(1)}" height="${Math.max(1, Math.abs(y1 - y0)).toFixed(1)}" rx="2" class="${x.v >= 0 ? "bar-pos" : "bar-neg"}"><title>${x.t}: ${usd(x.v)}</title></rect>`;
+  }).join("");
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}"><line class="zero" x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}"/>${rects}</svg>`;
+}
+
+function cumChart(cs) {
+  if (cs.length < 2) return "";
+  const W = 640, H = 200, p = 12;
+  const cum = [0, ...cs];
+  const mx = Math.max(0, ...cum), mn = Math.min(0, ...cum), rng = (mx - mn) || 1;
+  const y = v => p + (mx - v) / rng * (H - 2 * p);
+  const step = (W - 2 * p) / (cum.length - 1);
+  const xs = i => (p + i * step).toFixed(1);
+  const pts = cum.map((v, i) => `${xs(i)},${y(v).toFixed(1)}`).join(" ");
+  const last = cum[cum.length - 1];
+  const col = last >= 0 ? "var(--pos)" : "var(--neg)";
+  const area = `${xs(0)},${y(0)} ${pts} ${xs(cum.length - 1)},${y(0)}`;
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}"><polygon class="area" points="${area}" fill="${last >= 0 ? "var(--pos)" : "var(--neg)"}"/><line class="zero" x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke-dasharray="4 4"/><polyline class="cum" points="${pts}"/><circle cx="${xs(cum.length - 1)}" cy="${y(last).toFixed(1)}" r="6" fill="${col}"/></svg>`;
+}
+
+let RANGE = 30;
+const DAY = 86400000;
+const iso = t => new Date(t).toISOString().slice(0, 10);
+const ts = s => new Date(s + "T00:00:00Z").getTime();
+
+function weekStart(s) {
+  const t = ts(s), dow = (new Date(t).getUTCDay() + 6) % 7;
+  return iso(t - dow * DAY);
+}
+
+function bucket(hist, days) {
+  const last = hist[hist.length - 1][0];
+  const cut = iso(ts(last) - (days - 1) * DAY);
+  const rows = hist.filter(r => r[0] >= cut);
+  if (days <= 31) return rows.map(r => ({d: r[0], v: r[1], t: dt(r[0])}));
+  const m = new Map();
+  rows.forEach(r => { const w = weekStart(r[0]); m.set(w, (m.get(w) || 0) + r[1]); });
+  return [...m].map(([w, v]) => ({d: w, v, t: `${dt(w)} - ${dt(iso(ts(w) + 6 * DAY))}`}));
+}
+
+function drawDaily(A) {
+  const box = $("#dailyBox");
+  if (!box) return;
+  document.querySelectorAll("#rng button").forEach(b => b.classList.toggle("on", +b.dataset.r === RANGE));
+  const bars = bucket(A.history, RANGE);
+  if (!bars.length) { box.innerHTML = "<div class='sub'>Fara date.</div>"; return; }
+  const last = A.history[A.history.length - 1][0];
+  const d0 = bars[0].d;
+  const tot = bars.reduce((s, x) => s + x.v, 0);
+  const unit = RANGE <= 31 ? "zi" : "saptamana";
+  box.innerHTML = `<div class="sub" style="margin-bottom:10px">${dt(d0)} - ${dt(last)} · ≈ ${span(d0, last)}. Fiecare bara = o ${unit}: cat a intrat (verde) sau a iesit (rosu) din ETF-uri.</div>
+    ${dailyChart(bars)}
+    <div class="axis"><span>${dt(d0)}</span><span>${dt(last)}</span></div>
+    <div class="legend"><span><i class="dot" style="background:var(--pos)"></i>Intrari</span><span><i class="dot" style="background:var(--neg)"></i>Iesiri</span><span>Total: <b class="${cls(tot)}">${usd(tot)}</b></span></div>`;
+}
+
+function etfBars(list) {
+  if (!list.length) return "<div class='sub'>Fara date.</div>";
+  const mx = Math.max(...list.map(x => Math.abs(x.v))) || 1;
+  return list.map(x => {
+    const w = Math.abs(x.v) / mx * 100;
+    const col = x.v >= 0 ? "var(--pos)" : "var(--neg)";
+    return `<div class="hrow"><div class="t" title="${esc(x.n)}">${esc(x.t)}</div>
+      <div class="track"><div class="fill" style="left:0;width:${w.toFixed(1)}%;background:${col}"></div></div>
+      <div class="v ${cls(x.v)}">${usd(x.v)}</div></div>`;
+  }).join("");
+}
+
+function leaders(L) {
+  const row = (label, k) => {
+    const it = L[k] || {};
+    const b = it.buyer, s = it.seller;
+    return `<tr><td>${label}</td>
+      <td class="pos">${b ? usd(b[1]) : "-"}<small>${b ? esc(b[0]) + " · " + esc(b[2]) : ""}</small></td>
+      <td class="neg">${s ? usd(s[1]) : "-"}<small>${s ? esc(s[0]) + " · " + esc(s[2]) : ""}</small></td></tr>`;
+  };
+  return `<table><thead><tr><th>Perioada</th><th>Top inflows</th><th>Top outflows</th></tr></thead>
+    <tbody>${row("30 zile", "30d")}${row("1 an", "1y")}</tbody></table>`;
+}
+
+const kv = (k, v) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`;
+
+function render(a) {
+  const A = D.assets[a];
+  document.body.dataset.asset = a;
+  const badgeCls = A.badge.startsWith("LIVE") ? "live" : (A.badge.startsWith("NO") ? "bad" : "warn");
+  let h = `<div class="card hero"><div><div class="lbl">${esc(A.name)} PRICE</div>
+    <div class="price">${A.price != null ? "$" + A.price.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2}) : "N/A"}</div></div>
+    <span class="badge ${badgeCls}">${esc(A.badge)}</span></div>`;
+
+  h += `<h2>📊 ETF Flows</h2>`;
+  if (A.etf_error) {
+    h += `<div class="card">Date indisponibile: ${esc(A.etf_error)}</div>`;
+  } else {
+    const S = A.session, P = A.periods;
+    const card = (l, v, sub) => `<div class="stat"><div class="lbl">${l}</div><div class="val ${cls(v)}">${usd(v, l === "Ultima zi" ? 0 : 1)}</div><div class="sub">${sub}</div></div>`;
+    const per = k => `${dt(P[k].start)} - ${dt(P[k].end)}<br>≈ ${span(P[k].start, P[k].end)}`;
+    h += `<div class="g4">
+      ${card("Ultima zi", S.total, `${S.pos} intrari / ${S.neg} iesiri<br>${dt(S.date)}`)}
+      ${P["7d"] ? card("7 zile", P["7d"].total, per("7d")) : ""}
+      ${P["30d"] ? card("30 zile", P["30d"].total, per("30d")) : ""}
+      ${P["1y"] ? card("1 an", P["1y"].total, per("1y")) : ""}
+    </div><div class="sub" style="margin-top:8px">Perioadele numara doar zilele de tranzactionare (fara weekenduri).</div>`;
+    if (A.history.length > 1) {
+      const H = A.history, d0 = H[0][0], d1 = H[H.length - 1][0];
+      let c = 0; const cs = H.map(r => (c += r[1]));
+      const mxv = Math.max(...cs), mxi = cs.indexOf(mxv);
+      const ticks = [0, 1, 2, 3].map(k => `<span>${dt(H[Math.round(k * (H.length - 1) / 3)][0])}</span>`).join("");
+      h += `<h2>Flux net</h2><div class="card">
+        <div class="seg" id="rng"><button data-r="30">30 zile</button><button data-r="120">120 zile</button><button data-r="365">365 zile</button></div>
+        <div id="dailyBox"></div></div>`;
+      h += `<h2>Flux cumulat · de la lansare</h2><div class="card">
+        <div class="sub" style="margin-bottom:10px">Suma tuturor fluxurilor zilnice de la primul ETF din date (${dt(d0)}) pana azi (${dt(d1)}) · ≈ ${span(d0, d1)}. Arata cati bani au intrat sau au iesit in total din ETF-uri. Porneste de la 0 (linia punctata): linia urca cand intra mai mult decat iese si coboara cand ies mai multi bani.</div>
+        ${cumChart(cs)}<div class="axis">${ticks}</div>
+        <div class="legend"><span>Maxim atins: <b class="${cls(mxv)}">${usd(mxv)}</b> (${dt(H[mxi][0])})</span><span>Acum: <b class="${cls(c)}">${usd(c)}</b></span></div></div>`;
+    }
+    if (Object.keys(A.leaders).length) h += `<h2>🏆 ETF Leaders</h2><div class="card">${leaders(A.leaders)}</div>`;
+    if (A.per_etf.length) h += `<h2>Pe ETF · ${dt(S.date)}</h2><div class="card">${etfBars(A.per_etf)}</div>`;
+  }
+
+  const V = A.activity;
+  let act = "";
+  if (V.vol24 != null) act += kv("Volume 24h", "$" + (V.vol24 / 1e9).toFixed(2) + "B");
+  if (V.vol_change != null) act += kv("Trend volum (media 7z vs 7z)", `<span class="${cls(V.vol_change)}">${(V.vol_change > 0 ? "+" : "") + V.vol_change.toFixed(1)}%</span>`);
+  if (V.tx != null) act += kv("Tranzactii 24h", num(V.tx));
+  if (V.btc_sent != null) act += kv("BTC transferat (est.)", num(V.btc_sent) + " BTC");
+  act += kv("Activitate", esc(V.signal));
+  if (V.error) act += `<div class="sub">${esc(V.error)}</div>`;
+  h += `<h2>⛓️ On-chain & Market Activity</h2><div class="card">${act}</div>`;
+
+  const T = A.treasury;
+  let tr = kv("Holdings", `${num(T.holdings)} ${A.asset}`);
+  if (T.value_musd != null) tr += kv("Valoare", "$" + (T.value_musd / 1000).toFixed(2) + "B");
+  if (T.pct_supply != null) tr += kv("% din supply", T.pct_supply.toFixed(4) + "%");
+  tr += kv("Data", dt(T.date));
+  tr += `<div class="sub" style="margin-top:8px">Sursa: ${esc(T.source)}</div>`;
+  h += `<h2>🏦 Corporate Treasury · ${esc(T.company)} (${esc(T.ticker)})</h2><div class="card">${tr}</div>`;
+
+  if (A.notes.length) h += `<h2>🔎 Data Quality</h2>` + A.notes.map(n => `<div class="note">${esc(n)}</div>`).join("");
+  $("#app").innerHTML = h;
+  document.querySelectorAll("#rng button").forEach(b => b.onclick = () => { RANGE = +b.dataset.r; drawDaily(A); });
+  drawDaily(A);
+}
+
+function init() {
+  $("#upd").innerHTML = "Actualizat<br>" + esc(D.generated);
+  const keys = Object.keys(D.assets);
+  $("#tabs").innerHTML = keys.map(k => `<button class="tab" data-k="${k}">${k === "BTC" ? "🟠" : "🔷"} ${k}</button>`).join("");
+  const show = k => {
+    if (!D.assets[k]) k = keys[0];
+    document.querySelectorAll(".tab").forEach(b => b.classList.toggle("on", b.dataset.k === k));
+    render(k);
+  };
+  document.querySelectorAll(".tab").forEach(b => b.onclick = () => { location.hash = b.dataset.k; });
+  window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+  show(location.hash.slice(1));
+}
+init();
+</script>
+</body>
+</html>
+"""
+
+
+def _f(value, nd=2):
+    try:
+        return None if value is None else round(float(value), nd)
+    except (TypeError, ValueError):
+        return None
+
+
+def build_asset_payload(result: Dict) -> Dict:
+    asset = result["asset"]
+    etf, activity, treasury = result["etf"], result["activity"], result["treasury"]
+    names = ETF_MAP[asset]["etfs"]
+    summary = etf.get("summary") or {}
+    src = str(etf.get("source", "")).lower()
+
+    if etf.get("error"):
+        badge = "NO DATA"
+    elif "yfinance" in src:
+        badge = "ESTIMATE"
+    elif etf.get("cached"):
+        badge = "CACHED"
+    else:
+        badge = "LIVE DATA"
+
+    rows = etf.get("rows") or []
+    active = [
+        r for r in rows if any(abs(v) > 0.01 for v in r.get("flows", {}).values())
+    ]
+    # Istoric complet (de la lansarea ETF-urilor), compact: [data, flux net]
+    history = [
+        [pd.to_datetime(r["date"]).strftime("%Y-%m-%d"),
+         round(sum(r["flows"].values()), 1)]
+        for r in active
+    ]
+
+    per_etf = sorted(
+        [{"t": t, "n": names.get(t, t), "v": round(float(v), 1)}
+         for t, v in (etf.get("flows") or {}).items() if abs(v) > 0.01],
+        key=lambda x: x["v"], reverse=True,
+    )
+
+    periods, leaders = {}, {}
+    if summary and not summary.get("error"):
+        for key in ("7d", "30d", "1y"):
+            item = summary.get(key)
+            if item:
+                periods[key] = {"total": item["total"], "sessions": item["sessions"],
+                                "start": item.get("start"), "end": item.get("end")}
+        for key in ("30d", "1y"):
+            item = summary.get(key) or {}
+            entry = {}
+            for side in ("buyer", "seller"):
+                pair = item.get(side)
+                if pair:
+                    entry[side] = [pair[0], round(float(pair[1]), 1), names.get(pair[0], pair[0])]
+            if entry:
+                leaders[key] = entry
+
+    notes = []
+    if "yfinance" in src:
+        notes.append("ETF flows sunt estimari, nu fluxuri reale.")
+    if etf.get("cached"):
+        notes.append("Farside indisponibil: date din cache local.")
+    if str(treasury.get("source", "")).startswith("FALLBACK"):
+        notes.append("Treasury foloseste valori statice, posibil depasite.")
+
+    return {
+        "asset": asset,
+        "name": ASSET_NAMES.get(asset, asset),
+        "price": _f(result["price"]),
+        "badge": badge,
+        "etf_error": etf.get("error"),
+        "session": {
+            "date": etf.get("date"),
+            "total": _f(etf.get("total_net_musd"), 1),
+            "pos": int(etf.get("n_positive", 0)),
+            "neg": int(etf.get("n_negative", 0)),
+        },
+        "periods": periods,
+        "leaders": leaders,
+        "history": history,
+        "per_etf": per_etf,
+        "activity": {
+            "vol24": _f(activity.get("volume_24h_usd"), 0),
+            "vol_change": _f(activity.get("volume_7d_change_pct"), 1),
+            "tx": activity.get("tx_count_24h"),
+            "btc_sent": _f(activity.get("estimated_btc_sent"), 0),
+            "signal": activity.get("signal", "N/A"),
+            "error": activity.get("error"),
+        },
+        "treasury": {
+            "company": treasury.get("company"),
+            "ticker": treasury.get("ticker"),
+            "holdings": _f(treasury.get("holdings"), 0),
+            "value_musd": _f(treasury.get("holdings_value_musd"), 1),
+            "pct_supply": _f(treasury.get("pct_supply"), 4),
+            "date": treasury.get("date"),
+            "source": treasury.get("source", "N/A"),
+        },
+        "notes": notes,
+    }
+
 
 ASSET_NAMES = {"BTC": "BITCOIN", "ETH": "ETHEREUM"}
-SPACER = {"name": "\u200b", "value": "\u200b", "inline": True}
 
 
-def _usd(value, dec=1):
-    """Valoare in milioane USD -> $389M / $3.20B, cu semn."""
+def render_dashboard_html(results: List[Dict]) -> str:
+    payload = {
+        "generated": datetime.now(BUCHAREST).strftime("%d.%m.%Y %H:%M"),
+        "assets": {r["asset"]: build_asset_payload(r) for r in results},
+    }
+    data = json.dumps(payload, ensure_ascii=False, default=str).replace("</", "<\\/")
+    return DASHBOARD_TEMPLATE.replace("__DATA__", data)
+
+
+def save_dashboard_local(html: str) -> Optional[str]:
+    path = os.path.join(BASE_DIR, "dashboard.html")
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        return path
+    except OSError as exc:
+        print(f"[Dashboard] Scriere locala esuata: {exc}")
+        return None
+
+
+def publish_github(html: str) -> Optional[str]:
+    """Urca dashboard-ul pe GitHub Pages prin API (nu are nevoie de git pe Pi)."""
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPO", "").strip()  # ex: utilizator/crypto-dashboard
+    if not token or not repo or "/" not in repo:
+        print("[GitHub] Lipsesc GITHUB_TOKEN / GITHUB_REPO; omit publicarea.")
+        return None
+
+    branch = os.environ.get("GITHUB_BRANCH", "main")
+    file_path = os.environ.get("GITHUB_FILE", "index.html")
+    api = f"https://api.github.com/repos/{repo}/contents/{file_path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "CryptoResearchBot",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    sha = None
+    existing = _get(api, params={"ref": branch}, headers=headers, timeout=20)
+    if existing:
+        try:
+            sha = existing.json().get("sha")
+        except ValueError:
+            pass
+
+    body = {
+        "message": f"Update dashboard {datetime.now(BUCHAREST):%Y-%m-%d %H:%M}",
+        "content": base64.b64encode(html.encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    if sha:
+        body["sha"] = sha
+
+    try:
+        response = SESSION.put(api, json=body, headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        print(f"[GitHub] Eroare: {type(exc).__name__}")
+        return None
+
+    if response.status_code not in (200, 201):
+        print(f"[GitHub] Eroare HTTP {response.status_code}.")
+        if DEBUG:
+            print(response.text[:500])
+        return None
+
+    owner, name = repo.split("/", 1)
+    default_url = (
+        f"https://{owner}.github.io/"
+        if name.lower() == f"{owner.lower()}.github.io"
+        else f"https://{owner}.github.io/{name}/"
+    )
+    url = os.environ.get("DASHBOARD_URL", "").strip() or default_url
+    print(f"[GitHub] Dashboard publicat: {url}")
+    return url
+
+
+def _pages_url(remote: str) -> Optional[str]:
+    override = os.environ.get("DASHBOARD_URL", "").strip()
+    if override:
+        return override
+    match = re.search(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?/?$", remote)
+    if not match:
+        return None
+    owner, name = match.group(1), match.group(2)
+    if name.lower() == f"{owner.lower()}.github.io":
+        return f"https://{owner}.github.io/"
+    return f"https://{owner}.github.io/{name}/"
+
+
+def _git(args: List[str], cwd: Optional[str] = None, timeout: int = 90):
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault(
+        "GIT_SSH_COMMAND",
+        "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+    )
+    return subprocess.run(
+        ["git"] + args, cwd=cwd, env=env, timeout=timeout,
+        capture_output=True, text=True,
+    )
+
+
+def publish_git(html: str) -> Optional[str]:
+    """Publica dashboard-ul pe GitHub Pages prin git peste SSH."""
+    if shutil.which("git") is None:
+        print("[Git] git nu este instalat; omit publicarea.")
+        return None
+
+    remote = os.environ.get("GIT_REMOTE", "git@github.com:petruvlad123/Dashbord-.git")
+    branch = os.environ.get("GITHUB_BRANCH", "main")
+    repo_dir = os.environ.get(
+        "GIT_DASHBOARD_DIR", os.path.join(BASE_DIR, "dashboard_repo")
+    )
+    file_name = os.environ.get("GITHUB_FILE", "index.html")
+
+    try:
+        if not os.path.isdir(os.path.join(repo_dir, ".git")):
+            if os.path.exists(repo_dir):
+                shutil.rmtree(repo_dir)
+            result = _git(["clone", "--branch", branch, remote, repo_dir], timeout=180)
+            if result.returncode != 0:
+                print(f"[Git] Clone esuat: {result.stderr.strip()[:300]}")
+                return None
+        else:
+            result = _git(["fetch", "origin", branch], cwd=repo_dir)
+            if result.returncode != 0:
+                print(f"[Git] Fetch esuat: {result.stderr.strip()[:300]}")
+                return None
+            _git(["reset", "--hard", f"origin/{branch}"], cwd=repo_dir)
+
+        with open(os.path.join(repo_dir, file_name), "w", encoding="utf-8") as fh:
+            fh.write(html)
+        # Pages: fara procesare Jekyll
+        open(os.path.join(repo_dir, ".nojekyll"), "a").close()
+
+        _git(["add", file_name, ".nojekyll"], cwd=repo_dir)
+        if _git(["diff", "--cached", "--quiet"], cwd=repo_dir).returncode == 0:
+            print("[Git] Nicio schimbare de publicat.")
+            return _pages_url(remote)
+
+        message = f"Update dashboard {datetime.now(BUCHAREST):%Y-%m-%d %H:%M}"
+        result = _git(
+            ["-c", "user.name=CryptoReportBot",
+             "-c", "user.email=bot@users.noreply.github.com",
+             "commit", "-m", message],
+            cwd=repo_dir,
+        )
+        if result.returncode != 0:
+            print(f"[Git] Commit esuat: {result.stderr.strip()[:300]}")
+            return None
+
+        result = _git(["push", "origin", branch], cwd=repo_dir, timeout=120)
+        if result.returncode != 0:
+            print(f"[Git] Push esuat: {result.stderr.strip()[:300]}")
+            return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[Git] Eroare: {type(exc).__name__}: {exc}")
+        return None
+
+    url = _pages_url(remote)
+    print(f"[Git] Dashboard publicat: {url or 'OK'}")
+    return url
+
+
+def publish_dashboard(html: str) -> Optional[str]:
+    """Git/SSH mai intai; daca esueaza si exista token, API-ul GitHub."""
+    url = publish_git(html)
+    if url:
+        return url
+    if os.environ.get("GITHUB_TOKEN") and os.environ.get("GITHUB_REPO"):
+        return publish_github(html)
+    return None
+
+
+# ==================== DISCORD (rezumat scurt + link) ====================
+
+def fmt_usd_m(value, dec=1):
     if value is None:
         return "N/A"
     sign = "+" if value > 0 else ("-" if value < 0 else "")
@@ -908,33 +1464,61 @@ def _usd(value, dec=1):
     return f"{sign}${a:,.{dec}f}M"
 
 
-def _diff(text):
-    """Bloc diff: + = verde, - = rosu (functioneaza si pe mobil)."""
-    prefix = "" if text[:1] in "+-" else " "
-    return f"```diff\n{prefix}{text}\n```"
+def build_summary_embed(results: List[Dict], dashboard_url: Optional[str]) -> Dict:
+    now = datetime.now(BUCHAREST)
+    fields = []
+    first_flow = None
 
+    for r in results:
+        asset, price = r["asset"], r["price"]
+        etf, activity = r["etf"], r["activity"]
+        icon = "🟠" if asset == "BTC" else "🔷"
+        if first_flow is None:
+            first_flow = etf.get("total_net_musd")
 
-def _kv(pairs, width=32):
-    """Tabel eticheta ... valoare, aliniat, in bloc monospace."""
-    lines = []
-    for key, val in pairs:
-        gap = max(1, width - len(key) - len(val))
-        lines.append(f"{key}{' ' * gap}{val}")
-    return "```\n" + "\n".join(lines) + "\n```"
+        lines = []
+        if etf.get("error"):
+            lines.append(f"ETF: {etf['error']}")
+        else:
+            summary = etf.get("summary") or {}
+            dot = "🟢" if (etf.get("total_net_musd") or 0) >= 0 else "🔴"
+            lines.append(
+                f"{dot} Ultima zi: **{fmt_usd_m(etf.get('total_net_musd'), 0)}** "
+                f"({fmt_date(etf.get('date'))})"
+            )
+            parts = []
+            for key, label in (("7d", "7z"), ("30d", "30z"), ("1y", "1an")):
+                item = summary.get(key) if summary and not summary.get("error") else None
+                if item:
+                    parts.append(f"{label} {fmt_usd_m(item['total'])}")
+            if parts:
+                lines.append(" · ".join(parts))
+        if activity.get("volume_7d_change_pct") is not None:
+            lines.append(
+                f"Volum trend: {activity['volume_7d_change_pct']:+.1f}% · "
+                f"{activity.get('signal', '')}"
+            )
+        fields.append({
+            "name": f"{icon} {asset}  ·  ${price:,.0f}" if price else f"{icon} {asset}",
+            "value": "\n".join(lines)[:1024],
+            "inline": False,
+        })
 
+    description = f"{now:%d.%m.%Y · %H:%M} Romania"
+    if dashboard_url:
+        description += f"\n\n**[📈 Deschide dashboard-ul complet]({dashboard_url})**"
 
-def _leaders_block(asset, summary):
-    rows = [f"{'PERIOADA':<9}{'INFLOWS':>10}{'OUTFLOWS':>11}"]
-    for key, label in (("30d", "30 zile"), ("1y", "1 an")):
-        item = summary.get(key) or {}
-        buyer, seller = item.get("buyer"), item.get("seller")
-        b_val = _usd(buyer[1]) if buyer else "-"
-        s_val = _usd(seller[1]) if seller else "-"
-        b_tk = buyer[0] if buyer else ""
-        s_tk = seller[0] if seller else ""
-        rows.append(f"{label:<9}{b_val:>10}{s_val:>11}")
-        rows.append(f"{'':<9}{b_tk:>10}{s_tk:>11}")
-    return "```\n" + "\n".join(rows) + "\n```"
+    embed = {
+        "title": "📊 Crypto Market Report",
+        "description": description,
+        "color": _money_color(first_flow),
+        "fields": fields,
+        "footer": {"text": "Educational data, not financial advice"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if dashboard_url:
+        embed["url"] = dashboard_url
+    return embed
 
 
 def _money_color(value):
@@ -947,154 +1531,15 @@ def _money_color(value):
     return 0x5865F2
 
 
-def build_embed(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) -> Dict:
-    icon = "🟠" if asset == "BTC" else "🔷"
-    name = ASSET_NAMES.get(asset, asset)
-    now = datetime.now(BUCHAREST)
-
-    # Status badge
-    src = str(etf.get("source", "")).lower()
-    if etf.get("error"):
-        badge = "🔴 NO DATA"
-    elif "yfinance" in src:
-        badge = "🟡 ESTIMATE"
-    elif etf.get("cached"):
-        badge = "🟡 CACHED"
-    else:
-        badge = "🟢 LIVE DATA"
-
-    price_txt = f"${price:,.2f}" if price else "N/A"
-    description = (
-        f"{badge}  ·  {now:%d.%m.%Y · %H:%M} Romania\n\n"
-        f"**{name} PRICE**\n## {price_txt}"
-    )
-
-    fields = []
-
-    # ---------- ETF FLOWS ----------
-    if etf.get("error"):
-        fields.append({
-            "name": "📊 ETF FLOWS",
-            "value": f"Date indisponibile: {etf['error']}"[:1024],
-            "inline": False,
-        })
-    else:
-        summary = etf.get("summary") or {}
-        pos, neg = etf.get("n_positive", 0), etf.get("n_negative", 0)
-        fields.append({
-            "name": "📊 ETF FLOWS",
-            "value": f"Sesiune {fmt_date(etf.get('date'))}",
-            "inline": False,
-        })
-
-        last = etf.get("total_net_musd")
-        fields.append({
-            "name": "ULTIMA SESIUNE",
-            "value": _diff(_usd(last, 0)) + f"{pos} inflows / {neg} outflows",
-            "inline": True,
-        })
-        item7 = summary.get("7d") if summary and not summary.get("error") else None
-        fields.append({
-            "name": "7 ZILE",
-            "value": (_diff(_usd(item7["total"])) + f"{item7['sessions']} sesiuni")
-            if item7 else "N/A",
-            "inline": True,
-        })
-        fields.append(SPACER)
-
-        if summary and not summary.get("error"):
-            for key, label in (("30d", "30 ZILE"), ("1y", "1 AN")):
-                item = summary.get(key)
-                fields.append({
-                    "name": label,
-                    "value": (_diff(_usd(item["total"])) + f"{item['sessions']} sesiuni")
-                    if item else "N/A",
-                    "inline": True,
-                })
-            fields.append(SPACER)
-
-            fields.append({
-                "name": "🏆 ETF LEADERS",
-                "value": _leaders_block(asset, summary)[:1024],
-                "inline": False,
-            })
-
-    # ---------- ON-CHAIN & MARKET ACTIVITY ----------
-    pairs = []
-    if activity.get("volume_24h_usd") is not None:
-        pairs.append(("Volume 24h", f"${activity['volume_24h_usd'] / 1e9:.2f}B"))
-    if activity.get("volume_7d_change_pct") is not None:
-        pairs.append(("Trend volum (7z)", f"{activity['volume_7d_change_pct']:+.1f}%"))
-    if activity.get("tx_count_24h") is not None:
-        pairs.append(("Tranzactii 24h", f"{activity['tx_count_24h']:,}"))
-    if activity.get("estimated_btc_sent") is not None:
-        pairs.append(("BTC transferat", f"{activity['estimated_btc_sent']:,.0f} BTC"))
-    pairs.append(("Activitate", str(activity.get("signal", "N/A"))))
-
-    value = _kv(pairs)
-    if activity.get("error"):
-        value += f"\n_{activity['error']}_"
-    fields.append({
-        "name": "⛓️ ON-CHAIN & MARKET ACTIVITY",
-        "value": value[:1024],
-        "inline": False,
-    })
-
-    # ---------- CORPORATE TREASURY ----------
-    t_pairs = []
-    if treasury.get("holdings") is not None:
-        t_pairs.append(("Holdings", f"{treasury['holdings']:,.0f} {asset}"))
-    if treasury.get("holdings_value_musd") is not None:
-        t_pairs.append(("Valoare", _usd(treasury["holdings_value_musd"]).lstrip("+")))
-    if treasury.get("pct_supply") is not None:
-        t_pairs.append(("% Supply", f"{treasury['pct_supply']:.4f}%"))
-    t_pairs.append(("Data", fmt_date(treasury.get("date"))))
-
-    fields.append({
-        "name": f"🏦 CORPORATE TREASURY · {treasury['company']} ({treasury['ticker']})",
-        "value": (_kv(t_pairs) + f"_Sursa: {treasury.get('source', 'N/A')}_")[:1024],
-        "inline": False,
-    })
-
-    # ---------- DATA QUALITY ----------
-    notes = []
-    if "yfinance" in src:
-        notes.append("ETF flows sunt estimari, nu fluxuri reale.")
-    if etf.get("cached"):
-        notes.append("Farside indisponibil: date din cache local.")
-    if str(treasury.get("source", "")).startswith("FALLBACK"):
-        notes.append("Treasury foloseste valori statice, posibil depasite.")
-    if notes:
-        fields.append({
-            "name": "🔎 DATA QUALITY",
-            "value": "\n".join(f"• {n}" for n in notes)[:1024],
-            "inline": False,
-        })
-
-    return {
-        "title": f"{icon} {name} MARKET REPORT",
-        "description": description,
-        "color": _money_color(etf.get("total_net_musd")),
-        "fields": fields[:25],
-        "footer": {
-            "text": "Crypto Analytics · Educational data, not financial advice"
-        },
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-
-
-def send_discord_report(asset: str, price, etf: Dict, activity: Dict, treasury: Dict):
+def send_discord_summary(results: List[Dict], dashboard_url: Optional[str]):
     if not WEBHOOK_URL:
         print("[Discord] Webhook neconfigurat; omit trimiterea.")
         return
-
-    embed = build_embed(asset, price, etf, activity, treasury)
-    payload = {"embeds": [embed]}
-
+    payload = {"embeds": [build_summary_embed(results, dashboard_url)]}
     try:
         response = SESSION.post(WEBHOOK_URL, json=payload, timeout=15)
         if response.status_code in (200, 204):
-            print(f"[Discord] Raport {asset} trimis.")
+            print("[Discord] Rezumat trimis.")
         else:
             print(f"[Discord] Eroare HTTP {response.status_code}.")
             if DEBUG:
@@ -1105,7 +1550,7 @@ def send_discord_report(asset: str, price, etf: Dict, activity: Dict, treasury: 
 
 # ==================== EXECUTIE ====================
 
-def run_report(asset: str):
+def run_report(asset: str) -> Dict:
     asset = asset.upper()
     if asset not in ETF_MAP:
         raise ValueError(f"Asset nesuportat: {asset}")
@@ -1115,19 +1560,19 @@ def run_report(asset: str):
     print(f"{'=' * 58}")
     started = time.time()
 
-    print("[1/5] Pret...")
+    print("[1/4] Pret...")
     price = get_current_price(asset)
     print(f"      ${price:,.2f}" if price else "      N/A")
 
-    print("[2/5] ETF flows...")
+    print("[2/4] ETF flows...")
     etf = get_etf_flows(asset)
     print(f"      {etf.get('source', 'N/A')}")
 
-    print("[3/5] Market activity...")
+    print("[3/4] Market activity...")
     activity = get_market_activity(asset)
     print(f"      {activity.get('signal', 'N/A')}")
 
-    print("[4/5] Corporate treasury...")
+    print("[4/4] Corporate treasury...")
     treasury = get_treasury(asset, price)
     supply = get_circulating_supply(asset)
     if supply and treasury.get("holdings"):
@@ -1136,13 +1581,13 @@ def run_report(asset: str):
         )
     print(f"      {treasury.get('company')}")
 
-    report = build_report(asset, price, etf, activity, treasury)
-    print("\n" + report + "\n")
+    print("\n" + build_report(asset, price, etf, activity, treasury) + "\n")
+    print(f"Durata {asset}: {time.time() - started:.1f}s")
 
-    print("[5/5] Discord...")
-    send_discord_report(asset, price, etf, activity, treasury)
-
-    print(f"Durata: {time.time() - started:.1f}s")
+    return {
+        "asset": asset, "price": price, "etf": etf,
+        "activity": activity, "treasury": treasury,
+    }
 
 
 def main():
@@ -1154,9 +1599,20 @@ def main():
         print("[SQLite] Raportul nu poate continua fara initializarea bazei.")
         return
 
-    run_report("BTC")
-    time.sleep(3)
-    run_report("ETH")
+    results = []
+    for index, asset in enumerate(("BTC", "ETH")):
+        if index:
+            time.sleep(3)
+        results.append(run_report(asset))
+
+    print("\n[Dashboard] Generez pagina...")
+    html = render_dashboard_html(results)
+    local = save_dashboard_local(html)
+    if local:
+        print(f"[Dashboard] Salvat local: {local}")
+    url = publish_dashboard(html)
+
+    send_discord_summary(results, url)
 
 
 if __name__ == "__main__":
