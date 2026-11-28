@@ -127,7 +127,12 @@ CONFIG = {
     "output_dir": os.getenv("SENTIMENT_OUTPUT_DIR", "/home/pi/productie/raport_sentiment/"),
     "database": os.getenv("SENTIMENT_DB", "/home/pi/productie/raport_sentiment/sentiment.db"),
     "cmc_api_key": os.getenv("CMC_API_KEY", ""),
-    "discord_webhook": os.getenv("DISCORD_WEBHOOK", ""),
+    # Discord webhook: poate fi suprascris prin variabila de mediu DISCORD_WEBHOOK.
+    # Daca nu este setata, se foloseste implicit webhook-ul configurat mai jos.
+    "discord_webhook": os.getenv(
+        "DISCORD_WEBHOOK",
+        "https://discord.com/api/webhooks/1495438191405039728/xvjJDYdRuV9Ltq2TDVgjNCcl9nyFYqXO4_aRFCysZsSH741Me55F15Zvq2JbMmq5_9_U",
+    ),
     "momentum_range": 0.05,
     "macro_momentum_range": 0.01,
     "us10y_point_range": 0.10,
