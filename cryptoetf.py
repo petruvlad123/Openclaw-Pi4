@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-analiza_btc_onchain.py - v9.0
+analiza_btc_onchain.py - v9.1
 Raport BTC + ETH: ETF flows, market volume proxy si corporate treasury.
 SQLite local, creare automata, scrieri conditionale pentru microSD.
 """
@@ -402,6 +402,7 @@ def yfinance_estimate(asset: str) -> Dict:
 
     flows = {}
     errors = []
+    last_date = None
     for ticker in ETF_MAP[asset]["etfs"]:
         try:
             hist = yf.Ticker(ticker).history(
@@ -422,13 +423,13 @@ def yfinance_estimate(asset: str) -> Dict:
             flows[ticker] = round(
                 direction * estimated_musd * min(ratio, 3) * 0.3, 2
             )
+            last_date = str(hist.index[-1].date())
         except Exception:
             errors.append(ticker)
 
     if not flows:
         return {"error": "Nicio estimare disponibila", "source": "N/A", "rows": []}
 
-    last_date = str(hist.index[-1].date())
     return {
         "date": last_date,
         "flows": flows,
@@ -752,8 +753,7 @@ def get_treasury(asset: str, price: Optional[float]) -> Dict:
             result["source"] = "SEC EDGAR 8-K (extractie automata; verificati filing-ul)"
             break
 
-    # Fallback-urile sunt pastrate din configuratia initiala si marcate explicit
-    # ca statice; nu trebuie confundate cu o valoare live.
+    # Fallback-urile sunt valori statice; nu trebuie confundate cu o valoare live.
     if result["holdings"] is None:
         fallback = {
             "BTC": {"holdings": 553555, "date": "2026-04-07"},
@@ -786,7 +786,7 @@ def get_circulating_supply(asset: str) -> Optional[float]:
     return None
 
 
-# ==================== RAPORT TEXT ====================
+# ==================== RAPORT TEXT (consola) ====================
 
 def fmt_money_m(value):
     return f"{value:+,.1f}M" if value is not None else "N/A"
@@ -893,6 +893,50 @@ def build_report(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) -
 
 # ==================== DISCORD EMBED ====================
 
+ASSET_NAMES = {"BTC": "BITCOIN", "ETH": "ETHEREUM"}
+SPACER = {"name": "\u200b", "value": "\u200b", "inline": True}
+
+
+def _usd(value, dec=1):
+    """Valoare in milioane USD -> $389M / $3.20B, cu semn."""
+    if value is None:
+        return "N/A"
+    sign = "+" if value > 0 else ("-" if value < 0 else "")
+    a = abs(value)
+    if a >= 1000:
+        return f"{sign}${a / 1000:.2f}B"
+    return f"{sign}${a:,.{dec}f}M"
+
+
+def _diff(text):
+    """Bloc diff: + = verde, - = rosu (functioneaza si pe mobil)."""
+    prefix = "" if text[:1] in "+-" else " "
+    return f"```diff\n{prefix}{text}\n```"
+
+
+def _kv(pairs, width=32):
+    """Tabel eticheta ... valoare, aliniat, in bloc monospace."""
+    lines = []
+    for key, val in pairs:
+        gap = max(1, width - len(key) - len(val))
+        lines.append(f"{key}{' ' * gap}{val}")
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def _leaders_block(asset, summary):
+    rows = [f"{'PERIOADA':<9}{'INFLOWS':>10}{'OUTFLOWS':>11}"]
+    for key, label in (("30d", "30 zile"), ("1y", "1 an")):
+        item = summary.get(key) or {}
+        buyer, seller = item.get("buyer"), item.get("seller")
+        b_val = _usd(buyer[1]) if buyer else "-"
+        s_val = _usd(seller[1]) if seller else "-"
+        b_tk = buyer[0] if buyer else ""
+        s_tk = seller[0] if seller else ""
+        rows.append(f"{label:<9}{b_val:>10}{s_val:>11}")
+        rows.append(f"{'':<9}{b_tk:>10}{s_tk:>11}")
+    return "```\n" + "\n".join(rows) + "\n```"
+
+
 def _money_color(value):
     if value is None:
         return 0x5865F2
@@ -905,19 +949,29 @@ def _money_color(value):
 
 def build_embed(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) -> Dict:
     icon = "🟠" if asset == "BTC" else "🔷"
+    name = ASSET_NAMES.get(asset, asset)
     now = datetime.now(BUCHAREST)
-    daily_flow = etf.get("total_net_musd")
-    color = _money_color(daily_flow)
 
+    # Status badge
+    src = str(etf.get("source", "")).lower()
+    if etf.get("error"):
+        badge = "🔴 NO DATA"
+    elif "yfinance" in src:
+        badge = "🟡 ESTIMATE"
+    elif etf.get("cached"):
+        badge = "🟡 CACHED"
+    else:
+        badge = "🟢 LIVE DATA"
+
+    price_txt = f"${price:,.2f}" if price else "N/A"
     description = (
-        f"**{now:%d.%m.%Y · %H:%M} Romania**\n"
-        f"**Pret:** `${price:,.2f}`" if price else
-        f"**{now:%d.%m.%Y · %H:%M} Romania**\n**Pret:** `N/A`"
+        f"{badge}  ·  {now:%d.%m.%Y · %H:%M} Romania\n\n"
+        f"**{name} PRICE**\n## {price_txt}"
     )
 
     fields = []
 
-    # ETF flows
+    # ---------- ETF FLOWS ----------
     if etf.get("error"):
         fields.append({
             "name": "📊 ETF FLOWS",
@@ -925,112 +979,86 @@ def build_embed(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) ->
             "inline": False,
         })
     else:
-        summary = etf.get("summary", {})
-        session_value = fmt_money_m(etf.get("total_net_musd"))
-        session_date = fmt_date(etf.get("date"))
-        positive = etf.get("n_positive", 0)
-        negative = etf.get("n_negative", 0)
-
-        flow_lines = [
-            f"**Ultima sesiune:** `{session_value}`",
-            f"**Data:** {session_date}",
-            f"**ETF-uri:** {positive} intrari / {negative} iesiri",
-        ]
-        if summary and not summary.get("error"):
-            for key, label in (("7d", "7 zile"), ("30d", "30 zile"), ("1y", "1 an")):
-                item = summary.get(key)
-                if item:
-                    flow_lines.append(
-                        f"**{label}:** `{fmt_money_m(item['total'])}` "
-                        f"· {item['sessions']} sesiuni"
-                    )
+        summary = etf.get("summary") or {}
+        pos, neg = etf.get("n_positive", 0), etf.get("n_negative", 0)
         fields.append({
             "name": "📊 ETF FLOWS",
-            "value": "\n".join(flow_lines),
+            "value": f"Sesiune {fmt_date(etf.get('date'))}",
             "inline": False,
         })
 
+        last = etf.get("total_net_musd")
+        fields.append({
+            "name": "ULTIMA SESIUNE",
+            "value": _diff(_usd(last, 0)) + f"{pos} inflows / {neg} outflows",
+            "inline": True,
+        })
+        item7 = summary.get("7d") if summary and not summary.get("error") else None
+        fields.append({
+            "name": "7 ZILE",
+            "value": (_diff(_usd(item7["total"])) + f"{item7['sessions']} sesiuni")
+            if item7 else "N/A",
+            "inline": True,
+        })
+        fields.append(SPACER)
+
         if summary and not summary.get("error"):
-            top_lines = []
-            for key, label in (("30d", "30 zile"), ("1y", "1 an")):
-                item = summary.get(key, {})
-                buyer = item.get("buyer")
-                seller = item.get("seller")
-                if buyer:
-                    name = ETF_MAP[asset]["etfs"].get(buyer[0], buyer[0])
-                    top_lines.append(
-                        f"🟢 **{label} inflows:** `{fmt_money_m(buyer[1])}` "
-                        f"· {name} ({buyer[0]})"
-                    )
-                if seller:
-                    name = ETF_MAP[asset]["etfs"].get(seller[0], seller[0])
-                    top_lines.append(
-                        f"🔴 **{label} outflows:** `{fmt_money_m(seller[1])}` "
-                        f"· {name} ({seller[0]})"
-                    )
-            if top_lines:
+            for key, label in (("30d", "30 ZILE"), ("1y", "1 AN")):
+                item = summary.get(key)
                 fields.append({
-                    "name": "🏆 ETF LEADERS",
-                    "value": "\n".join(top_lines)[:1024],
-                    "inline": False,
+                    "name": label,
+                    "value": (_diff(_usd(item["total"])) + f"{item['sessions']} sesiuni")
+                    if item else "N/A",
+                    "inline": True,
                 })
+            fields.append(SPACER)
 
-    # Market activity
-    activity_lines = []
+            fields.append({
+                "name": "🏆 ETF LEADERS",
+                "value": _leaders_block(asset, summary)[:1024],
+                "inline": False,
+            })
+
+    # ---------- ON-CHAIN & MARKET ACTIVITY ----------
+    pairs = []
     if activity.get("volume_24h_usd") is not None:
-        activity_lines.append(
-            f"**Volume 24h:** `${activity['volume_24h_usd']/1e9:.2f}B`"
-        )
+        pairs.append(("Volume 24h", f"${activity['volume_24h_usd'] / 1e9:.2f}B"))
     if activity.get("volume_7d_change_pct") is not None:
-        change = activity["volume_7d_change_pct"]
-        marker = "🟢" if change > 0 else ("🔴" if change < 0 else "⚪")
-        activity_lines.append(
-            f"{marker} **Trend volum:** `{change:+.1f}%` "
-            "(media 7z vs 7z precedente)"
-        )
+        pairs.append(("Trend volum (7z)", f"{activity['volume_7d_change_pct']:+.1f}%"))
     if activity.get("tx_count_24h") is not None:
-        activity_lines.append(f"**Tranzactii:** `{activity['tx_count_24h']:,}` · 24h")
+        pairs.append(("Tranzactii 24h", f"{activity['tx_count_24h']:,}"))
     if activity.get("estimated_btc_sent") is not None:
-        activity_lines.append(
-            f"**BTC transferat:** `{activity['estimated_btc_sent']:,.0f} BTC` · estimare"
-        )
-    activity_lines.append(f"**Activitate:** {activity.get('signal', 'N/A')}")
-    if activity.get("error"):
-        activity_lines.append(f"_{activity['error']}_")
-    if not activity_lines:
-        activity_lines = ["Date indisponibile"]
+        pairs.append(("BTC transferat", f"{activity['estimated_btc_sent']:,.0f} BTC"))
+    pairs.append(("Activitate", str(activity.get("signal", "N/A"))))
 
+    value = _kv(pairs)
+    if activity.get("error"):
+        value += f"\n_{activity['error']}_"
     fields.append({
         "name": "⛓️ ON-CHAIN & MARKET ACTIVITY",
-        "value": "\n".join(activity_lines)[:1024],
+        "value": value[:1024],
         "inline": False,
     })
 
-    # Treasury
-    treasury_lines = []
+    # ---------- CORPORATE TREASURY ----------
+    t_pairs = []
     if treasury.get("holdings") is not None:
-        treasury_lines.append(
-            f"**Holdings:** `{treasury['holdings']:,.0f} {asset}`"
-        )
+        t_pairs.append(("Holdings", f"{treasury['holdings']:,.0f} {asset}"))
     if treasury.get("holdings_value_musd") is not None:
-        treasury_lines.append(
-            f"**Valoare:** `${treasury['holdings_value_musd']:,.1f}M`"
-        )
+        t_pairs.append(("Valoare", _usd(treasury["holdings_value_musd"]).lstrip("+")))
     if treasury.get("pct_supply") is not None:
-        treasury_lines.append(f"**Supply:** `{treasury['pct_supply']:.4f}%`")
-    treasury_lines.extend([
-        f"**Data:** {fmt_date(treasury.get('date'))}",
-        f"**Sursa:** {treasury.get('source', 'N/A')}",
-    ])
+        t_pairs.append(("% Supply", f"{treasury['pct_supply']:.4f}%"))
+    t_pairs.append(("Data", fmt_date(treasury.get("date"))))
+
     fields.append({
         "name": f"🏦 CORPORATE TREASURY · {treasury['company']} ({treasury['ticker']})",
-        "value": "\n".join(treasury_lines)[:1024],
+        "value": (_kv(t_pairs) + f"_Sursa: {treasury.get('source', 'N/A')}_")[:1024],
         "inline": False,
     })
 
-    # Data quality notes
+    # ---------- DATA QUALITY ----------
     notes = []
-    if "yfinance" in str(etf.get("source", "")).lower():
+    if "yfinance" in src:
         notes.append("ETF flows sunt estimari, nu fluxuri reale.")
     if etf.get("cached"):
         notes.append("Farside indisponibil: date din cache local.")
@@ -1039,14 +1067,14 @@ def build_embed(asset: str, price, etf: Dict, activity: Dict, treasury: Dict) ->
     if notes:
         fields.append({
             "name": "🔎 DATA QUALITY",
-            "value": "\n".join(f"• {note}" for note in notes)[:1024],
+            "value": "\n".join(f"• {n}" for n in notes)[:1024],
             "inline": False,
         })
 
     return {
-        "title": f"{icon} {asset} MARKET REPORT",
+        "title": f"{icon} {name} MARKET REPORT",
         "description": description,
-        "color": color,
+        "color": _money_color(etf.get("total_net_musd")),
         "fields": fields[:25],
         "footer": {
             "text": "Crypto Analytics · Educational data, not financial advice"
