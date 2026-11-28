@@ -11,7 +11,7 @@ import re
 import time
 import sqlite3
 import warnings
-from datetime import datetime, timedelta
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from typing import Optional, Dict, List
 from contextlib import contextmanager
