@@ -1,4 +1,4 @@
-"""analiza_btc_onchain.py  —  v8.5 (SQLite, microSD friendly)
+"""analiza_btc_onchain.py  —  v8.6 (SQLite, microSD friendly)
 Raporteaza BTC + ETH: ETF Flows (Farside) + Volum tranzactionare (proxy)
 Istoric ETF local in SQLite; creare automata a bazei la prima pornire.
 
@@ -7,6 +7,9 @@ API-uri (toate free, fara cheie):
   - Farside                        → ETF flows
   - CoinGecko                      → volum tranzactionare (proxy)
   - Blockchain.info                → BTC tx volume proxy
+
+CHANGELOG v8.6:
+  - Raport (consola + card Discord) in acelasi stil ca Market Sentiment Analyzer
 
 CHANGELOG v8.4:
   - [C1] Corectat parse_cell pentru separatoare de mii (1,105.4 → 1105.4)
@@ -37,6 +40,7 @@ import requests
 import pandas as pd
 import numpy as np
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 # ==================== CONFIGURARE ====================
 SYMBOL = "BTC"  # default, suprascris in run_report
@@ -292,10 +296,6 @@ def _get(url: str, params: dict = None, retries: int = 3,
         if attempt < retries:
             time.sleep(backoff * attempt)
     return None
-
-def _sep(char="─", width=68): return char * width
-
-def _section(title): print(f"\n{C}{_sep('═')}{X}\n{B}{C}  {title}{X}\n{C}{_sep('─')}]{X}")
 
 def _extract_name(ticker): return cfg["etfs"][ticker][0] if ticker in cfg["etfs"] else ticker
 
@@ -1055,267 +1055,192 @@ def get_corporate_treasury(asset: str, price: Optional[float]) -> Dict:
     return result
 
 
-def _signal_color(signal: str) -> str:
-    s = signal.upper()
-    if any(x in s for x in ("ACUMUL", "INTRARE", "LTH ACUMUL")):
-        return G
-    if any(x in s for x in ("DISTRIBU", "IESIRE", "LTH DISTRIBU")):
-        return R
-    return Y
+# ========================= 5. Raport + Discord (stil sentiment.py) =========================
+BUCHAREST = ZoneInfo("Europe/Bucharest")
 
-def print_report(price, etf_data, onchain: Dict, symbol: str = "BTC"):
-    ICON = "🟠" if symbol == "BTC" else "🔷"
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"\n{B}{C}{'='*68}]{X}")
-    print(f"{B}{C}  {ICON} RAPORT {symbol}  --  {now}]{X}")
-    print(f"{B}{C}{'='*68}]{X}")
 
-    if price:
-        print(f"\n  💰 Pret curent {symbol}:  {C}{B}${price:,.2f} USD{X}")
-    else:
-        print(f"  {W}Pret curent:{X} {Y}N/A{X}")
+def build_report(price, etf_data: Dict, onchain: Dict, symbol: str = "BTC") -> str:
+    """Raport text pe sectiuni; acelasi text sta la baza cardului Discord."""
+    icon = "🟠" if symbol == "BTC" else "🔷"
+    local_now = datetime.now(BUCHAREST)
+    lines = [f"{icon} RAPORT {symbol} · ETF & ON-CHAIN",
+             f"{local_now:%d.%m.%Y · %H:%M} (Romania)"]
+    notes = []
 
-    # ── ETF Flows ──────────────────────────────────────────────────────
-    w7 = etf_data.get("_7d_summary", {})
-    _section(f"📊 ETF FLUXURI  [{etf_data.get('date', 'N/A')}]")
-    if etf_data.get("error") or etf_data.get("total_net_musd") is None:
-        print(f"  {R}!  Date ETF indisponibile{X}")
+    def section(title):
+        lines.extend(["", title, "─" * 38])
+
+    def row(name, value, extra=""):
+        lines.append(f"{name:<13}{value:>12}   {extra}".rstrip())
+
+    def musd(value):
+        return f"{value:+,.1f}M"
+
+    def short_date(text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").strftime("%d.%m.%Y")
+        except (TypeError, ValueError):
+            return text or "N/A"
+
+    section("💰 PRET")
+    row(symbol, f"${price:,.2f}" if price else "N/A")
+
+    # ── ETF ──
+    total = etf_data.get("total_net_musd")
+    unavailable = bool(etf_data.get("error")) or total is None
+    day = "" if unavailable else f" · sesiunea {short_date(etf_data.get('date'))}"
+    section("📊 ETF FLUXURI" + day)
+    w = etf_data.get("_7d_summary") or {}
+    if unavailable:
+        lines.append("Date indisponibile")
     elif etf_data.get("all_zero"):
-        print(f"  {Y}!  Weekend / sarbatoare — date lipsa{X}")
+        lines.append("Weekend / sarbatoare: date lipsa")
     else:
-        total = etf_data["total_net_musd"]
-        tc    = G if total > 0 else R
-        ts    = "+" if total >= 0 else ""
-        print(f"  📅 Azi:    {tc}{B}{ts}{total:.1f}M USD{X}  "
-              f"{D}({etf_data.get('n_positive',0)} in / {etf_data.get('n_negative',0)} out){X}")
+        row("Ultima zi", musd(total),
+            f"{etf_data.get('n_positive', 0)} in / {etf_data.get('n_negative', 0)} out")
+        if w and not w.get("error"):
+            row("7 zile", musd(w["total_7d_musd"]), f"{w['n_7d']} zile")
+            row("30 zile", musd(w["total_30d_musd"]), f"{w['n_30d']} zile")
+            if w.get("total_1y_musd") is not None:
+                row("1 an", musd(w["total_1y_musd"]),
+                    f"{w.get('n_1y', 0)} zile, din {short_date(w.get('1y_from_date'))}")
 
-        # [R7] Marcare estimare yfinance
-        if etf_data.get("method") == "yfinance_proxy" or "yfinance" in etf_data.get("source", "").lower():
-            print(f"  {Y}⚠️  Datele ETF sunt ESTIMARI din volum, NU fluxuri reale!{X}")
+    if not unavailable and not etf_data.get("all_zero") and w and not w.get("error"):
+        tops = (("30z intrari", w.get("top_buyer30")), ("30z iesiri", w.get("top_seller30")),
+                ("1an intrari", w.get("top_buyer1y")), ("1an iesiri", w.get("top_seller1y")))
+        if any(item for _, item in tops):
+            section("🏆 TOP ETF")
+            for name, item in tops:
+                if item:
+                    row(name, musd(item["musd"]), f"{item['name']} ({item['ticker']})")
 
-        if w7 and not w7.get("error"):
-            t7   = w7["total_7d_musd"]
-            t30  = w7["total_30d_musd"]
-            t1y  = w7.get("total_1y_musd")
-            c7   = G if t7  > 0 else R
-            c30  = G if t30 > 0 else R
-            s7   = "+" if t7  >= 0 else ""
-            s30  = "+" if t30 >= 0 else ""
-
-            print(f"  📈 7z:    {c7}{B}{s7}{t7:.1f}M USD{X}  {D}({w7['n_7d']} zile){X}")
-            print(f"  📆 30z:   {c30}{B}{s30}{t30:.1f}M USD{X}  {D}({w7['n_30d']} zile){X}")
-
-            # ── TOP per 30 zile ──
-            b30  = w7.get("top_buyer30")
-            s30e = w7.get("top_seller30")
-            if b30:
-                print(f"  🟢 Top 30z +: {B}{b30['name']}{X} ({b30['ticker']})  {G}+{b30['musd']:.1f}M USD{X}")
-            if s30e:
-                print(f"  🔴 Top 30z -: {B}{s30e['name']}{X} ({s30e['ticker']})  {R}{s30e['musd']:.1f}M USD{X}")
-
-            # ── 1 AN ──────────────────────────────────────────────────
-            if t1y is not None:
-                c1y = G if t1y > 0 else R
-                s1y = "+" if t1y >= 0 else ""
-                from_dt = w7.get("1y_from_date", "")
-                print(f"\n  {C}{B}{'─'*50}]{X}")
-                print(f"  📅 1 AN ({from_dt} → azi):")
-                print(f"  {'─'*44}")
-                print(f"  Total net:  {c1y}{B}{s1y}{t1y:.1f}M USD{X}  {D}({w7.get('n_1y',0)} zile de trading){X}")
-
-                # Top buyer / seller 1 an
-                b1y  = w7.get("top_buyer1y")
-                s1ye = w7.get("top_seller1y")
-                if b1y:
-                    print(f"  🟢 Top 1y +: {B}{b1y['name']}{X} ({b1y['ticker']})  {G}+{b1y['musd']:.1f}M USD{X}")
-                if s1ye:
-                    print(f"  🔴 Top 1y -: {B}{s1ye['name']}{X} ({s1ye['ticker']})  {R}{s1ye['musd']:.1f}M USD{X}")
-
-                # [R8] Afisare top 5 ETF-uri pe 1 an
-                breakdown = w7.get("etf_1y_breakdown", [])
-                if breakdown:
-                    print(f"\n  Top 5 ETF-uri pe 1 an:")
-                    for i, item in enumerate(breakdown[:5], 1):
-                        sign = "+" if item["musd"] >= 0 else ""
-                        col = G if item["musd"] >= 0 else R
-                        print(f"    {i}. {item['name']} ({item['ticker']})  {col}{sign}{item['musd']:.1f}M USD{X}")
-
-    # ── Volum tranzactionare (proxy) ─────────────────────────────────
+    # ── Volum ──
     nf = onchain.get("netflow", {})
-    _section("⛓️  VOLUM TRANZACTIONARE (PROXY)")
+    section("⛓️ VOLUM TRANZACTIONARE (PROXY)")
     if nf.get("error") and not nf.get("volume_24h_usd"):
-        print(f"  {Y}!  {nf.get('error', 'indisponibil')}]{X}")
+        lines.append("Sursa indisponibila")
     else:
-        sc = _signal_color(nf.get("signal", ""))
-        print(f"  Sursa:            {D}{nf.get('source', 'N/A')}]{X}")
         if nf.get("volume_24h_usd"):
-            vol_b = nf["volume_24h_usd"] / 1e9
-            print(f"  Volum 24h:        {D}${vol_b:.2f}B USD{X}")
+            row("Volum 24h", f"${nf['volume_24h_usd'] / 1e9:.2f}B")
         if nf.get("volume_7d_change_pct") is not None:
-            chg  = nf["volume_7d_change_pct"]
-            col  = G if chg < -10 else (R if chg > 10 else D)
-            sign = "+" if chg >= 0 else ""
-            print(f"  Var volum 7d:     {col}{sign}{chg:.1f}%{X}  "
-                  f"{D}(scadere = acumulare silentioasa){X}")
+            row("Volum 7z", f"{nf['volume_7d_change_pct']:+.1f}%")
         if nf.get("tx_count_24h"):
-            print(f"  Tranzactii 24h:   {D}{nf['tx_count_24h']:,}]{X}")
+            row("Tranzactii", f"{nf['tx_count_24h']:,}", "24h")
         if nf.get("netflow_proxy"):
-            print(f"  Est. volum BTC:   {D}{nf['netflow_proxy']:,.0f} BTC{X}")
-        sig_val = nf.get("signal", "N/A")
-        sig_em  = "🟢" if "ACUMUL" in sig_val else ("🔴" if "DISTRIBU" in sig_val else "🟡")
-        print(f"  {sig_em} Semnal:  {sc}{B}{sig_val}]{X}")
+            row("Est. volum", f"{nf['netflow_proxy']:,.0f}", "BTC")
+        row("Semnal", nf.get("signal", "N/A"))
 
-    # ── Treasury ──────────────────────────────────────────────────────
+    # ── Treasury ──
     tr = onchain.get("treasury", {})
     if tr and not tr.get("error"):
-        _section(f"🏦 CORPORATE TREASURY  [{tr.get('ticker','?')}]")
-        print(f"  Companie:    {B}{tr['company']}{X} ({tr['ticker']})")
-        if tr.get("holdings"):
-            print(f"  Holdings:    {C}{B}{tr['holdings']:,.0f} {symbol}]{X}")
+        section(f"🏦 TREASURY · {tr.get('company', '?')} ({tr.get('ticker', '?')})")
+        row("Holdings", f"{tr['holdings']:,.0f}" if tr.get("holdings") else "N/A",
+            symbol if tr.get("holdings") else "")
         if tr.get("holdings_value_musd"):
-            print(f"  Valoare pozitie: {C}{B}${tr['holdings_value_musd']:,.1f}M USD{X}")
+            row("Valoare", f"${tr['holdings_value_musd']:,.1f}M")
         if tr.get("pct_supply") is not None:
-            pct = tr["pct_supply"]
-            col = G if pct > 1 else (Y if pct > 0.1 else D)
-            print(f"  % Supply:    {col}{B}{pct:.4f}%{X}")
+            row("% Supply", f"{tr['pct_supply']:.4f}%")
         if tr.get("last_purchase_date"):
-            print(f"  Ultima data: {D}{tr['last_purchase_date']}{X}  {D}(SEC 8-K){X}")
-        if tr.get("source"):
-            print(f"  Sursa:       {D}{tr['source']}]{X}")
+            row("Data", short_date(tr["last_purchase_date"]), tr.get("source", ""))
 
-    print(f"\n{C}{_sep('=')}]{X}")
-    print(f"{D}  ⚠️  Date educative. Nu constituie sfaturi financiare.{X}")
-    print(f"{C}{_sep('=')}{X}\n")
+    # ── Avertismente despre calitatea datelor ──
+    source = etf_data.get("source", "")
+    if "yfinance" in source.lower():
+        notes.append(("ETF", "Valorile sunt ESTIMARI din volum, nu fluxuri reale"))
+    if etf_data.get("cached"):
+        notes.append(("ETF", "Farside indisponibil: date din istoricul local"))
+    if str(tr.get("source", "")).startswith("fallback"):
+        notes.append(("Treasury", "Surse live indisponibile: valoare de rezerva, posibil veche"))
+    if notes:
+        section("🔎 DE URMARIT")
+        for name, note in notes:
+            lines.extend([f"🔸 {name}", f"   {note}"])
+
+    lines.extend(["", "ℹ️ NOTA", "─" * 38, "Date educative. Nu constituie sfaturi financiare."])
+    return "\n".join(lines)
 
 
-# ========================= 5. Discord =========================
+def print_report(price, etf_data, onchain: Dict, symbol: str = "BTC"):
+    print("\n" + build_report(price, etf_data, onchain, symbol) + "\n")
+
+
+def split_message(report: str, limit: int = 1900) -> List[str]:
+    chunks, current = [], ""
+    for line in report.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            chunks.append(current)
+            current = ""
+        current += line
+    if current:
+        chunks.append(current)
+    return [c for c in chunks if c.strip()]
+
+
+def format_embed_line(title: str, line: str) -> str:
+    """Transforma un rand din raportul text in format pentru card."""
+    parts = re.split(r"\s{2,}", line.strip())
+    if "URMARIT" in title:
+        if line.startswith("🔸"):
+            return f"🔸 **{line[1:].strip()}**"
+        return line.strip()
+    if len(parts) >= 2:
+        extra = f"  ·  {' '.join(parts[2:])}" if len(parts) > 2 else ""
+        return f"{parts[0]}  **{parts[1]}**{extra}"
+    return line
+
+
+def build_embed(report: str) -> Dict:
+    blocks = report.strip().split("\n\n")
+    header = blocks[0].splitlines()
+    fields = []
+    for block in blocks[1:]:
+        lines = block.splitlines()
+        title = lines[0]
+        body = [format_embed_line(title, x) for x in lines[1:] if set(x) != {"─"}]
+        fields.append({"name": title, "value": "\n".join(body) or "—", "inline": False})
+    return {"title": header[0], "description": header[1],
+            "color": 0x2F6FED, "fields": fields}
+
+
+def embed_fits(embed: Dict) -> bool:
+    """Limitele Discord pentru un card."""
+    total = len(embed["title"]) + len(embed["description"])
+    for field in embed["fields"]:
+        if len(field["name"]) > 256 or len(field["value"]) > 1024:
+            return False
+        total += len(field["name"]) + len(field["value"])
+    return total <= 6000 and len(embed["fields"]) <= 25
+
+
 def send_discord_report(price, etf_data, onchain: Dict, symbol: str = "BTC"):
     if not WEBHOOK_URL:
         if DEBUG:
             print(f"{D}DISCORD_WEBHOOK nu este setat; omit trimiterea.{X}")
         return
 
-    now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    nf   = onchain.get("netflow", {})
-    w7   = etf_data.get("_7d_summary", {})
-    ICON = "🟠" if symbol == "BTC" else "🔷"
-
-    SEP  = "─" * 44
-    SEP2 = "━" * 44
-
-    def sign(v): return "+" if v >= 0 else ""
-
-    lines = []
-
-    # ── HEADER ──────────────────────────────────────────────────
-    lines.append(f"**{ICON} RAPORT {symbol}  |  {now}**")
-    if price:
-        lines.append(f"💰 **{symbol}:** `${price:,.2f} USD`")
-    lines.append(f"`{SEP2}`")
-
-    # ── ETF ─────────────────────────────────────────────────────
-    lines.append(f"**📊 ETF  |  {etf_data.get('date','N/A')}**")
-    if etf_data.get("error") or etf_data.get("total_net_musd") is None:
-        lines.append("  date indisponibile")
-    elif etf_data.get("all_zero"):
-        lines.append("  weekend / sarbatoare")
+    report = build_report(price, etf_data, onchain, symbol)
+    embed = build_embed(report)
+    if embed_fits(embed):
+        payloads = [{"embeds": [embed]}]
     else:
-        total = etf_data["total_net_musd"]
-        lines.append(f"  📅 Azi:   `{sign(total)}{total:.1f}M`  "
-                     f"({etf_data.get('n_positive',0)} in / {etf_data.get('n_negative',0)} out)")
-        # [R7] Marcare estimare yfinance
-        if etf_data.get("method") == "yfinance_proxy" or "yfinance" in etf_data.get("source", "").lower():
-            lines.append("  ⚠️ **Date ETF sunt ESTIMARI din volum, NU fluxuri reale!**")
-
-        if w7 and not w7.get("error"):
-            t7   = w7["total_7d_musd"]
-            t30  = w7["total_30d_musd"]
-            t1y  = w7.get("total_1y_musd")
-            b30  = w7.get("top_buyer30")
-            s30e = w7.get("top_seller30")
-            b1y  = w7.get("top_buyer1y")
-            s1ye = w7.get("top_seller1y")
-
-            lines.append(f"  📈 7z:   `{sign(t7)}{t7:.1f}M`  ({w7['n_7d']} zile)")
-            lines.append(f"  📆 30z:  `{sign(t30)}{t30:.1f}M`  ({w7['n_30d']} zile)")
-            if b30:
-                lines.append(f"  🟢 30z+: {b30['name']} ({b30['ticker']})  `+{b30['musd']:.1f}M`")
-            if s30e:
-                lines.append(f"  🔴 30z-: {s30e['name']} ({s30e['ticker']})  `{s30e['musd']:.1f}M`")
-
-            # ── 1 AN ─────────────────────────────────────────────
-            if t1y is not None:
-                from_dt = w7.get("1y_from_date", "")
-                lines.append(f"`{SEP}`")
-                lines.append(f"**📅 1 AN  ({from_dt} → azi)**")
-                lines.append(f"  Total net:  `{sign(t1y)}{t1y:.1f}M USD`  ({w7.get('n_1y',0)} zile)")
-                if b1y:
-                    lines.append(f"  🟢 Top +: {b1y['name']} ({b1y['ticker']})  `+{b1y['musd']:.1f}M`")
-                if s1ye:
-                    lines.append(f"  🔴 Top -: {s1ye['name']} ({s1ye['ticker']})  `{s1ye['musd']:.1f}M`")
-                # Nu afisam breakdown in Discord (prea lung)
-
-    lines.append(f"`{SEP}`")
-
-    # ── Volum tranzactionare (proxy) ─────────────────────────────────
-    lines.append("**⛓️ VOLUM TRANZACTIONARE (PROXY)**")
-    if not nf.get("error") or nf.get("volume_24h_usd"):
-        if nf.get("volume_24h_usd"):
-            lines.append(f"  Vol 24h:  `${nf['volume_24h_usd']/1e9:.2f}B`")
-        if nf.get("volume_7d_change_pct") is not None:
-            chg = nf["volume_7d_change_pct"]
-            lines.append(f"  Vol 7d:   `{sign(chg)}{chg:.1f}%`")
-        if nf.get("tx_count_24h"):
-            lines.append(f"  Tx 24h:   `{nf['tx_count_24h']:,}`")
-        sig    = nf.get("signal", "N/A")
-        sig_em = "🟢" if "ACUMUL" in sig else ("🔴" if "DISTRIBU" in sig else "🟡")
-        lines.append(f"  {sig_em} `{sig}`")
-    else:
-        lines.append("  indisponibil")
-
-    lines.append("")
-
-    # ── TREASURY ─────────────────────────────────────────────────
-    tr = onchain.get("treasury", {})
-    if tr and not tr.get("error"):
-        lines.append(f"**🏦 TREASURY  |  {tr.get('ticker','?')}**")
-        lines.append(f"  {tr['company']} ({tr['ticker']})")
-        if tr.get("holdings"):
-            lines.append(f"  Holdings:  `{tr['holdings']:,.0f} {symbol}`")
-        if tr.get("holdings_value_musd"):
-            lines.append(f"  Valoare pozitie:  `${tr['holdings_value_musd']:,.1f}M USD`")
-        if tr.get("pct_supply") is not None:
-            lines.append(f"  % Supply:  `{tr['pct_supply']:.4f}%`")
-        if tr.get("last_purchase_date"):
-            lines.append(f"  Ultima achizitie: `{tr['last_purchase_date']}`  _(SEC 8-K)_")
-
-    lines.append(f"`{SEP2}`")
-
-    # ── TRIMITERE ────────────────────────────────────────────────
-    content_msg = "\n".join(lines)
-
-    def split_msg(text: str, limit: int = 1990) -> List[str]:
-        parts = []
-        while len(text) > limit:
-            cut = text.rfind("\n", 0, limit)
-            if cut == -1:
-                cut = limit
-            parts.append(text[:cut])
-            text = text[cut:].lstrip("\n")
-        if text:
-            parts.append(text)
-        return parts
-
+        payloads = [{"content": chunk} for chunk in split_message(report)]
     try:
-        for chunk in split_msg(content_msg):
-            r = requests.post(WEBHOOK_URL, json={"content": chunk}, timeout=15)
+        for payload in payloads:
+            r = requests.post(WEBHOOK_URL, json=payload, timeout=15)
             if r.status_code not in (200, 204):
-                print(f"{R}! Eroare Discord ({r.status_code}): {r.text[:200]}]{X}")
+                print(f"{R}! Eroare Discord ({r.status_code}){X}")
                 return
-            time.sleep(0.3)
-        print(f"{G}OK Raport trimis pe Discord (text pur)!{X}")
+            time.sleep(0.5)
+        print(f"{G}OK Raport trimis pe Discord!{X}")
     except Exception as e:
-        print(f"{R}! Exceptie Discord: {e}]{X}")
+        # Nu afisam textul erorii: poate contine webhook-ul
+        print(f"{R}! Exceptie Discord: {type(e).__name__}{X}")
 
 
 # ========================= MAIN =========================
