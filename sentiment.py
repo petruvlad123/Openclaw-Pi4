@@ -1,5 +1,10 @@
 """
-MARKET SENTIMENT ANALYZER v4.3
+MARKET SENTIMENT ANALYZER v4.4
+
+v4.4:
+- US2Y si diferenta 10Y-2Y (FRED DGS2 / DGS10, aceeasi zi)
+- Inversiunea curbei: adancime, durata si minimul perioadei
+- Inversiunea se incheie dupa 3 observatii consecutive cu diferenta >= 0
 
 v4.3:
 - Fear & Greed: arata de cate zile e in zona de frica / lacomie (si in extrema)
@@ -53,13 +58,13 @@ Modificari fata de v3.2:
 
 Dependinte: pip install aiohttp
 Variabile (mediu sau .env langa script):
-    FRED_API_KEY       recomandat (calendar CPI / Employment)
+    FRED_API_KEY       recomandat (calendar CPI / Employment, US2Y)
     DISCORD_WEBHOOK    optional
     CMC_API_KEY        optional
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v4_3.py --test
+    python3 sentiment_v4_4.py --test
 """
 
 import asyncio
@@ -97,7 +102,9 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "4.3",
+    "version": "4.4",
+    "yc_reset_days": 3,     # observatii consecutive >= 0 care inchid inversiunea
+    "yc_history_start": "2000-01-01",
     "fg_alert_days": 14,    # zile calendaristice in extrema (21 = 3 saptamani)
     "fg_reset_days": 3,     # valori consecutive in afara zonei pentru resetare
     "fg_history_limit": 400,
@@ -607,6 +614,90 @@ async def fetch_yahoo(session, name, tickers):
         except Exception as error:
             parse_failed(name, error)
     return None
+
+
+# ============================================================
+# CURBA DOBANZILOR 10Y-2Y (FRED)
+# ============================================================
+
+def parse_fred_series(data):
+    """Returneaza {data: valoare}; FRED marcheaza zilele fara valoare cu '.'."""
+    result = {}
+    for item in data["observations"]:
+        value = safe_float(item.get("value"))
+        if value is not None:
+            result[date.fromisoformat(item["date"])] = value
+    if not result:
+        raise ValueError("serie goala")
+    return result
+
+
+def inversion_streak(spreads):
+    """
+    Perioada de inversiune activa. Incepe la prima diferenta negativa si se
+    incheie dupa yc_reset_days observatii consecutive >= 0.
+    """
+    items = sorted(spreads.items())
+    start, outside, lowest = None, 0, None
+    truncated = False
+    for position, (day, spread) in enumerate(items):
+        if spread < 0:
+            if start is None:
+                start, lowest = day, spread
+                truncated = position == 0
+            lowest = min(lowest, spread)
+            outside = 0
+        elif start is not None:
+            outside += 1
+            if outside >= CONFIG["yc_reset_days"]:
+                start, outside, lowest = None, 0, None
+    if start is None:
+        return None
+    return {"start": start, "days": (items[-1][0] - start).days + 1,
+            "pause": outside, "lowest": lowest, "truncated": truncated}
+
+
+def analyze_yield_curve(us2y, us10y):
+    common = sorted(set(us2y) & set(us10y))
+    if len(common) < 2:
+        raise ValueError("date comune insuficiente")
+    spreads = {d: round(us10y[d] - us2y[d], 2) for d in common}
+    last, previous = common[-1], common[-2]
+    return {"date": last, "us2y": us2y[last],
+            "us2y_delta": us2y[last] - us2y[previous],
+            "spread": spreads[last], "inversion": inversion_streak(spreads)}
+
+
+async def fetch_yield_curve(session):
+    key = CONFIG["fred_api_key"]
+    if not key:
+        ERRORS["FRED US2Y"] = "FRED_API_KEY lipseste"
+        return None
+    series = []
+    for name, series_id in (("FRED US2Y", "DGS2"), ("FRED DGS10", "DGS10")):
+        data = await request(
+            session, name,
+            "https://api.stlouisfed.org/fred/series/observations"
+            f"?series_id={series_id}&api_key={key}&file_type=json"
+            f"&observation_start={CONFIG['yc_history_start']}",
+            timeout=30)
+        if data is None:
+            return None
+        try:
+            series.append(parse_fred_series(data))
+        except Exception as error:
+            # fara textul erorii: raspunsul sau URL-ul pot contine cheia
+            ERRORS[name] = f"Format neasteptat ({type(error).__name__})"
+            return None
+    try:
+        curve = analyze_yield_curve(*series)
+    except Exception as error:
+        ERRORS["FRED US2Y"] = f"Format neasteptat ({type(error).__name__})"
+        return None
+    if (datetime.now(timezone.utc).date() - curve["date"]).days > 10:
+        ERRORS["FRED US2Y"] = f"Date vechi ({curve['date']:%d.%m.%Y})"
+        return None
+    return curve
 
 
 # ============================================================
@@ -1379,6 +1470,30 @@ def build_report(data, now):
     else:
         row("US10Y", "N/A")
 
+    # FRED publica mai tarziu decat Yahoo, deci data este afisata separat
+    curve = data.get("yield_curve")
+    if not curve:
+        row("US2Y", "N/A")
+        row("10Y-2Y", "N/A")
+    else:
+        row("US2Y", f"{curve['us2y']:.2f}%",
+            f"{curve['us2y_delta']:+.2f} pp [{curve['date']:%d.%m}]")
+        inversion = curve["inversion"]
+        if inversion is None:
+            row("10Y-2Y", f"{curve['spread']:+.2f} pp", "fara inversiune")
+        else:
+            duration = fg_days_text(inversion)
+            pause = (f" (pauza {inversion['pause']}/{CONFIG['yc_reset_days']})"
+                     if inversion["pause"] else "")
+            state = "iesire temporara" if inversion["pause"] else "inversata"
+            row("10Y-2Y", f"{curve['spread']:+.2f} pp", f"{state} · {duration}")
+            since = ("cel putin din" if inversion["truncated"] else "din")
+            lines.append(f"   ↳ {since} {inversion['start']:%d.%m.%Y}, "
+                         f"minim {inversion['lowest']:+.2f} pp{pause}")
+            notes.append(("10Y-2Y",
+                          f"Inversiune de {duration}{pause}: semnal istoric de "
+                          "recesiune, fara moment precis"))
+
     section("🧭 SENTIMENT")
     for name, value, streaks in (("Actiuni F&G", cnn_fg, cnn_streaks),
                                  ("Crypto F&G", crypto_fg, crypto_streaks)):
@@ -1506,6 +1621,7 @@ async def main(test_mode=False, discord_test=False):
             "coingecko": fetch_coingecko_markets(session),
             "gecko_global": fetch_coingecko_global(session),
             "unemployment": fetch_unemployment(session),
+            "yield_curve": fetch_yield_curve(session),
             "calendar": fetch_events(session),
             "ipos": fetch_ipos(session),
         }
