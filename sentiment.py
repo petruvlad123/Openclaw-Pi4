@@ -1,5 +1,11 @@
 """
-MARKET SENTIMENT ANALYZER v4.2
+MARKET SENTIMENT ANALYZER v4.3
+
+v4.3:
+- Fear & Greed: arata de cate zile e in zona de frica / lacomie (si in extrema)
+- DE URMARIT: F&G apare doar dupa minim 14 zile in zona extrema
+- Perioada se reseteaza dupa 3 valori zilnice consecutive iesite spre neutru
+- Zilele se calculeaza din istoricul sursei (CNN: doar zilele luni-vineri)
 
 v4.2:
 - Card Discord: calendarul are acelasi stil ca restul sectiunilor
@@ -53,7 +59,7 @@ Variabile (mediu sau .env langa script):
     BLS_CONTACT_EMAIL  optional (rezerva BLS iCal)
 
 Test fara Discord, fisier TXT si SQLite:
-    python3 sentiment_v4_2.py --test
+    python3 sentiment_v4_3.py --test
 """
 
 import asyncio
@@ -91,7 +97,10 @@ def load_env_file():
 load_env_file()
 
 CONFIG = {
-    "version": "4.2",
+    "version": "4.3",
+    "fg_alert_days": 14,    # zile calendaristice in extrema (21 = 3 saptamani)
+    "fg_reset_days": 3,     # valori consecutive in afara zonei pentru resetare
+    "fg_history_limit": 400,
     "ipo_window_days": 30,
     "fred_api_key": os.getenv("FRED_API_KEY") or "7bf70cdd18ef3af6add2e49be98bf021",
     "bls_contact_email": os.getenv("BLS_CONTACT_EMAIL", ""),
@@ -271,6 +280,115 @@ def parse_failed(name, error):
 
 
 # ============================================================
+# DURATA IN ZONELE FEAR & GREED
+# ============================================================
+
+# Aceleasi limite ca in fear_greed_text
+FG_ZONES = {
+    "extreme_fear": lambda v: v <= 20,
+    "fear": lambda v: v <= 40,
+    "greed": lambda v: v > 59,
+    "extreme_greed": lambda v: v >= 80,
+}
+
+
+def parse_fg_history(items, time_key, value_key, divisor=1):
+    """Returneaza {data UTC: valoare}; la dubluri ramane cea mai noua."""
+    points = []
+    for item in items:
+        stamp = safe_float(item.get(time_key))
+        value = safe_float(item.get(value_key))
+        if stamp is not None and value is not None:
+            points.append((stamp / divisor, clamp(value)))
+    return {datetime.fromtimestamp(stamp, timezone.utc).date(): value
+            for stamp, value in sorted(points)}
+
+
+def fg_streak(history, zone):
+    """
+    Perioada activa intr-o zona. Incepe la prima valoare din zona si se
+    incheie doar dupa fg_reset_days valori consecutive in afara ei.
+    """
+    inside = FG_ZONES[zone]
+    start, outside, previous = None, 0, None
+    truncated, first_segment = False, True
+    for day, value in sorted(history.items()):
+        # gol mare in date: nu presupunem continuitate
+        gap = previous is not None and (day - previous).days > 7
+        if gap:
+            start, outside, first_segment = None, 0, True
+        if inside(value):
+            if start is None:
+                start = day
+                truncated = first_segment  # poate fi inceput inainte de date
+            outside = 0
+        elif start is not None:
+            outside += 1
+            if outside >= CONFIG["fg_reset_days"]:
+                start, outside = None, 0
+        previous, first_segment = day, False
+    if start is None:
+        return None
+    return {"days": (previous - start).days + 1, "pause": outside,
+            "truncated": truncated}
+
+
+def fg_duration(history, value, today, weekdays_only):
+    """Adauga valoarea curenta in istoric si calculeaza perioadele."""
+    if not history:
+        return {}
+    points = {d: v for d, v in history.items()
+              if d <= today and not (weekdays_only and d.weekday() >= 5)}
+    if not points or (today - max(points)).days > 7:
+        return {}  # istoric invechit
+    if not (weekdays_only and today.weekday() >= 5):
+        points[today] = value
+    return {zone: fg_streak(points, zone) for zone in FG_ZONES}
+
+
+def fg_days_text(streak):
+    prefix = "min. " if streak["truncated"] else ""
+    unit = "zi" if streak["days"] == 1 and not prefix else "zile"
+    return f"{prefix}{streak['days']} {unit}"
+
+
+def fg_pause_text(streak):
+    if not streak["pause"]:
+        return ""
+    return f" (pauza {streak['pause']}/{CONFIG['fg_reset_days']})"
+
+
+def fg_describe(value, streaks):
+    """Returneaza (text langa valoare, randuri suplimentare, alerte)."""
+    label = fear_greed_text(value)
+    extra, details, alerts = label, [], []
+    for side, name, extreme_note in (
+        ("fear", "frica", ", dar nu confirma un minim"),
+        ("greed", "lacomie", ": atentie la corectii"),
+    ):
+        broad = streaks.get(side)
+        extreme = streaks.get(f"extreme_{side}")
+        current = FG_ZONES[side](value)
+        in_extreme = FG_ZONES[f"extreme_{side}"](value)
+        if current:
+            main = extreme if in_extreme else broad
+            if main:
+                extra = f"{label} · {fg_days_text(main)}"
+            if in_extreme and broad:
+                details.append(f"in zona de {name}: {fg_days_text(broad)}")
+        elif broad:  # iesire temporara, perioada nu s-a resetat
+            details.append(
+                f"{name}: {fg_days_text(broad)}{fg_pause_text(broad)}")
+        if extreme and not in_extreme:
+            details.append(f"{name} extrema: {fg_days_text(extreme)}"
+                           f"{fg_pause_text(extreme)}")
+        if extreme and extreme["days"] >= CONFIG["fg_alert_days"]:
+            alerts.append(f"{name.capitalize()} extrema de {fg_days_text(extreme)}"
+                          f"{fg_pause_text(extreme)}{extreme_note}")
+    return extra, details, alerts
+
+
+# ============================================================
 # CNN SI CRYPTO F&G
 # ============================================================
 
@@ -293,9 +411,17 @@ async def fetch_cnn_fg(session):
             score = safe_float(data["fear_and_greed_historical"]["data"][-1]["y"])
         if score is None:
             raise ValueError("scor lipsa")
-        return clamp(score)
     except Exception as error:
         return parse_failed("CNN F&G", error)
+    try:
+        history = parse_fg_history(
+            data["fear_and_greed_historical"]["data"], "x", "y", 1000)
+    except Exception as error:
+        print(f"[WARN] CNN F&G istoric: {type(error).__name__}")
+        history = {}
+    if not history:
+        ERRORS["CNN F&G istoric"] = "Indisponibil; durata nu poate fi calculata"
+    return {"value": clamp(score), "history": history}
 
 
 async def fetch_cmc(session, name, endpoint):
@@ -317,20 +443,40 @@ async def fetch_cmc_fng(session):
         if isinstance(item, list):
             item = item[0]
         value = safe_float(item["value"])
-        return None if value is None else clamp(value)
+        if value is None:
+            return None
     except Exception as error:
         return parse_failed("CMC F&G", error)
+    history = {}
+    past = await fetch_cmc(
+        session, "CMC F&G istoric",
+        f"/v3/fear-and-greed/historical?limit={CONFIG['fg_history_limit']}")
+    if past is not None:
+        try:
+            history = parse_fg_history(past["data"], "timestamp", "value")
+        except Exception as error:
+            parse_failed("CMC F&G istoric", error)
+    return {"value": clamp(value), "history": history}
 
 
 async def fetch_alternative_fng(session):
-    data = await request(session, "Alternative F&G", "https://api.alternative.me/fng/?limit=1")
+    data = await request(
+        session, "Alternative F&G",
+        f"https://api.alternative.me/fng/?limit={CONFIG['fg_history_limit']}")
     if data is None:
         return None
     try:
         value = safe_float(data["data"][0]["value"])
-        return None if value is None else clamp(value)
+        if value is None:
+            return None
     except Exception as error:
         return parse_failed("Alternative F&G", error)
+    try:
+        history = parse_fg_history(data["data"], "timestamp", "value")
+    except Exception as error:
+        print(f"[WARN] Alternative F&G istoric: {type(error).__name__}")
+        history = {}
+    return {"value": clamp(value), "history": history}
 
 
 async def fetch_cmc_global(session):
@@ -1085,14 +1231,6 @@ def note_us10y(delta):
     return None
 
 
-def note_fear_greed(value):
-    if value <= 20:
-        return "Frica extrema, dar nu confirma un minim"
-    if value >= 80:
-        return "Optimism extrem: atentie la corectii"
-    return None
-
-
 def note_usdt(value):
     if value >= 7:
         return "Peste 7%: posibila pozitionare defensiva"
@@ -1129,12 +1267,20 @@ INLINE_SIGNALS = {
 def build_report(data, now):
     dxy, vix, us10y = data.get("dxy"), data.get("vix"), data.get("us10y")
     spy, qqq = data.get("spy"), data.get("qqq")
-    cnn_fg = data.get("cnn_fg")
+    cnn_data = data.get("cnn_fg") or {}
+    cnn_fg = cnn_data.get("value")
 
     if data.get("cmc_fg") is not None:
-        crypto_fg, fg_source = data["cmc_fg"], "CMC"
+        crypto_data = data["cmc_fg"]
     else:
-        crypto_fg, fg_source = data.get("alternative_fg"), "Alternative.me"
+        crypto_data = data.get("alternative_fg") or {}
+    crypto_fg = crypto_data.get("value")
+
+    today = now.astimezone(timezone.utc).date()
+    cnn_streaks = ({} if cnn_fg is None else fg_duration(
+        cnn_data.get("history"), cnn_fg, today, weekdays_only=True))
+    crypto_streaks = ({} if crypto_fg is None else fg_duration(
+        crypto_data.get("history"), crypto_fg, today, weekdays_only=False))
 
     momentum, altseason = analyze_coingecko(data.get("coingecko"))
     btc, eth = momentum.get("bitcoin"), momentum.get("ethereum")
@@ -1234,12 +1380,15 @@ def build_report(data, now):
         row("US10Y", "N/A")
 
     section("🧭 SENTIMENT")
-    for name, value in (("Actiuni F&G", cnn_fg), ("Crypto F&G", crypto_fg)):
+    for name, value, streaks in (("Actiuni F&G", cnn_fg, cnn_streaks),
+                                 ("Crypto F&G", crypto_fg, crypto_streaks)):
         if value is None:
             row(name, "N/A")
-        else:
-            row(name, f"{value:.0f}/100", fear_greed_text(value),
-                note_fear_greed(value))
+            continue
+        extra, details, alerts = fg_describe(value, streaks)
+        row(name, f"{value:.0f}/100", extra)
+        lines.extend(f"   ↳ {detail}" for detail in details)
+        notes.extend((name, alert) for alert in alerts)
 
     section("₿ DOMINANTA CRYPTO")
     for name, value, note in (("BTC", btc_dom[0], None),
@@ -1279,10 +1428,18 @@ def build_report(data, now):
                      + (" (incomplet)" if calendar["status"] != "OK" else ""))
 
     # Semnale HIGH/MEDIUM care nu sunt deja acoperite de comentarii
+    # Semnalele combinate cu F&G extrem cer aceeasi durata minima
+    def long_fear(streaks):
+        streak = streaks.get("extreme_fear")
+        return bool(streak) and streak["days"] >= CONFIG["fg_alert_days"]
+
+    gated = {"EQUITY CAPITULATION WATCH": long_fear(cnn_streaks),
+             "CRYPTO FEAR WITH POSITIVE BTC MOMENTUM": long_fear(crypto_streaks)}
     notes += [(title, message) for level, title, message in interpret_market(
         vix, cnn_fg, crypto_fg, dxy, us10y, spy, qqq,
         btc, eth, usdt_dom[0], altseason)
-        if level != "LOW" and title not in INLINE_SIGNALS]
+        if level != "LOW" and title not in INLINE_SIGNALS
+        and gated.get(title, True)]
     if notes:
         section("🔎 DE URMARIT")
         for name, note in notes:
