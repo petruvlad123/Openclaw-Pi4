@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Repara treasury (v10.4) in toate copiile cryptoetf.py.
+"""Repara treasury (v10.5) in codul care genereaza dashboardul.
 
 Rulare:  python3 repara_cryptoetf.py
 
-Cauta in folderul home, face backup, repara si testeaza live BTC si ETH.
+Cauta in home, /opt, /srv si in folderele din crontab orice .py care produce
+treasury (indiferent de nume), face backup, repara si testeaza live BTC si ETH.
 Testul nu trimite pe Discord si nu publica pe GitHub.
 """
 
 import ast
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -19,12 +21,12 @@ START = "# === TREASURY LIVE START ==="
 END = "# === TREASURY LIVE END ==="
 
 BLOCK = r'''# === TREASURY LIVE START ===
-# treasury v10.4
+# treasury v10.5
 import json
 import os
 import re
 import time
-from datetime import date, datetime
+from datetime import date as _tr_date, datetime as _tr_datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -92,7 +94,7 @@ def _tr_sec(url: str):
 def _tr_iso(text: str) -> Optional[str]:
     try:
         clean = text.replace(",", " ")
-        return datetime.strptime(" ".join(clean.split()), "%B %d %Y").date().isoformat()
+        return _tr_datetime.strptime(" ".join(clean.split()), "%B %d %Y").date().isoformat()
     except ValueError:
         return None
 
@@ -197,7 +199,7 @@ def _tr_from_sec(asset: str) -> Optional[Dict]:
                     break
         if hits:
             best = max(hits, key=lambda h: h["date"])
-            return {**best, "source": "SEC EDGAR 8-K (v10.4)"}
+            return {**best, "source": "SEC EDGAR 8-K (v10.5)"}
     print(f"[Treasury] {asset}: nicio cifra gasita in {len(filings)} filing-uri 8-K.")
     return None
 
@@ -239,7 +241,7 @@ def _tr_write_cache(data: Dict) -> None:
 
 
 def _tr_age(iso_date: str) -> int:
-    return (date.today() - date.fromisoformat(iso_date)).days
+    return (_tr_date.today() - _tr_date.fromisoformat(iso_date)).days
 
 
 def get_treasury(asset: str, price: Optional[float] = None) -> Dict:
@@ -311,7 +313,7 @@ def apply_patch(source: str) -> str:
         source = "".join(lines[:first - 1]) + insert + "".join(lines[node.end_lineno:])
 
     if marker not in source:
-        raise RuntimeError("Nu am gasit get_treasury() in cryptoetf.py.")
+        raise RuntimeError("Nu am gasit get_treasury() in fisier.")
     updated = source.replace(marker, BLOCK, 1)
     ast.parse(updated)
     if len(_defs(updated)) != 1:
@@ -325,7 +327,7 @@ def live_test(target: Path) -> None:
         return
     code = (
         "import sys; sys.path.insert(0, '.')\n"
-        "import cryptoetf as c\n"
+        f"import {target.stem} as c\n"
         "for a in ('BTC', 'ETH'):\n"
         "    r = c.get_treasury(a)\n"
         "    print(a, '|', r['holdings'], '|', r['date'], '|', r['source'])\n"
@@ -337,16 +339,93 @@ def live_test(target: Path) -> None:
         print("Testul live a depasit 10 minute.")
 
 
-def find_targets() -> list:
-    """Toate copiile cryptoetf.py din home si de langa acest script."""
-    found = set()
-    for root in {Path.home(), Path(__file__).resolve().parent}:
+def _cron_text() -> str:
+    try:
+        return subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+    except OSError:
+        return ""
+
+
+def scan() -> tuple:
+    """Returneaza (fisiere de reparat, fisiere cu FALLBACK STATIC nereparabile)."""
+    me = Path(__file__).resolve()
+    roots = {Path.home(), me.parent, Path("/opt"), Path("/srv")}
+    for path in re.findall(r"(/[^\s'\";&|>]+)", _cron_text()):
+        p = Path(path)
+        folder = p if p.is_dir() else p.parent
+        if folder.is_dir() and str(folder).startswith(("/home/", "/root", "/opt", "/srv", "/var/www")):
+            roots.add(folder)
+    targets, others, seen = [], [], set()
+    for root in sorted(roots):
         for folder, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if not d.startswith(".")
-                       and d not in ("venv", "env", "site-packages", "__pycache__")]
-            if "cryptoetf.py" in files:
-                found.add((Path(folder) / "cryptoetf.py").resolve())
-    return sorted(found)
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in
+                       ("venv", "env", "site-packages", "node_modules", "__pycache__")]
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = (Path(folder) / name).resolve()
+                if path in seen or path == me:
+                    continue
+                seen.add(path)
+                try:
+                    source = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if "__TREASURY_PLACEHOLDER__" in source:  # alt script de reparare
+                    continue
+                static = "FALLBACK STATIC" in source
+                if not (static or name == "cryptoetf.py" or START in source):
+                    continue
+                try:
+                    nodes = _defs(source)
+                except SyntaxError:
+                    others.append(path)
+                    continue
+                if nodes:
+                    targets.append(path)
+                elif static or name == "cryptoetf.py":
+                    others.append(path)
+    return sorted(targets), sorted(others)
+
+
+def show_static(path: Path) -> None:
+    """Arata contextul liniilor care mai contin textul vechi."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return
+    for n, line in enumerate(lines):
+        if "FALLBACK STATIC" in line:
+            print(f"--- {path}, linia {n + 1}")
+            for i in range(max(0, n - 8), min(len(lines), n + 3)):
+                print(f"{i + 1:5}: {lines[i]}")
+
+
+def ensure_user_agent(folder: Path) -> None:
+    """SEC cere un User-Agent cu email; fara el nu exista date live."""
+    env = folder / ".env"
+    try:
+        text = env.read_text(encoding="utf-8-sig") if env.exists() else ""
+    except OSError:
+        return
+    current = os.environ.get("SEC_USER_AGENT", "")
+    for line in text.splitlines():
+        key, sep, raw = line.strip().partition("=")
+        if sep and key.replace("export ", "").strip() == "SEC_USER_AGENT":
+            current = current or raw.strip().strip("\"'")
+    if "@" in current and "example.com" not in current.lower():
+        return
+    if not sys.stdin.isatty():
+        print(f"Adauga in {env}:  SEC_USER_AGENT=Nume email@domeniu")
+        return
+    email = input("Email pentru SEC (necesar pentru date live, Enter = sar): ").strip()
+    if "@" not in email:
+        return
+    keep = [l for l in text.splitlines()
+            if l.split("=")[0].replace("export ", "").strip() != "SEC_USER_AGENT"]
+    keep.append(f'SEC_USER_AGENT="CryptoDashboard {email}"')
+    env.write_text("\n".join(keep) + "\n", encoding="utf-8")
+    print(f"Salvat in {env}")
 
 
 def patch_file(target: Path) -> bool:
@@ -354,47 +433,50 @@ def patch_file(target: Path) -> bool:
     updated = apply_patch(source)
     if updated != source:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup = target.with_name(f"cryptoetf.py.{stamp}.bak")
+        backup = target.with_name(f"{target.name}.{stamp}.bak")
         backup.write_text(source, encoding="utf-8")
-        temp = target.with_name("cryptoetf.py.tmp")
+        temp = target.with_name(f"{target.name}.new")
         temp.write_text(updated, encoding="utf-8")
-        os.chmod(temp, target.stat().st_mode)
+        info = target.stat()
+        os.chmod(temp, info.st_mode)
+        try:  # pastreaza proprietarul daca rulezi cu sudo
+            os.chown(temp, info.st_uid, info.st_gid)
+        except (OSError, AttributeError):
+            pass
         os.replace(temp, target)
         print(f"REPARAT (backup: {backup.name})")
     else:
-        print("v10.4 este deja aplicat.")
-    left = [str(n) for n, line in enumerate(updated.splitlines(), 1)
-            if "FALLBACK STATIC" in line]
-    if left:
-        print(f"Atentie: 'FALLBACK STATIC' mai apare la liniile {', '.join(left)}.")
+        print("v10.5 este deja aplicat.")
+    show_static(target)
     return True
 
 
 def main() -> int:
-    targets = find_targets()
-    if not targets:
-        print("Nu am gasit niciun cryptoetf.py.")
-        return 1
+    targets, others = scan()
     errors = 0
     for target in targets:
         print(f"\n=== {target}", flush=True)
         try:
             patch_file(target)
+            ensure_user_agent(target.parent)
             live_test(target)
             print(f"Publica dashboard-ul cu:\n  cd '{target.parent}' && "
-                  "python3 cryptoetf.py")
+                  f"python3 {target.name}")
         except Exception as exc:
             errors += 1
             print(f"Nereparat: {type(exc).__name__}: {exc}")
+    for path in others:
+        print(f"\n=== {path}\nFara get_treasury() reparabil; nu l-am modificat.")
+        show_static(path)
+    if not targets:
+        print("\nNimic reparat. Daca nu apare niciun fisier mai sus, codul care "
+              "publica dashboard-ul nu este pe acest calculator (sau e la alt user: "
+              "incearca cu sudo).")
     print("\n--- Cron ---", flush=True)
-    try:
-        cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
-        lines = [l for l in cron.splitlines()
-                 if "crypto" in l.lower() and not l.lstrip().startswith("#")]
-        print("\n".join(lines) or "Nicio linie 'crypto' in crontab-ul acestui user.")
-    except OSError:
-        print("crontab indisponibil.")
-    return 2 if errors else 0
+    lines = [l for l in _cron_text().splitlines()
+             if l.strip() and not l.lstrip().startswith("#")]
+    print("\n".join(lines) or "Crontab gol pentru acest user.")
+    return 2 if errors else (0 if targets else 1)
 
 
 if __name__ == "__main__":
