@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Patch treasury v10.3 pentru cryptoetf.py (repara MSTR).
+"""Repara treasury (v10.3) in toate copiile cryptoetf.py.
 
-Ruleaza din acelasi director cu cryptoetf.py:
-    python3 patch_treasury_v10_3.py
+Rulare:  python3 repara_cryptoetf.py
 
-Inlocuieste doar codul de treasury, apoi testeaza live BTC si ETH.
+Cauta in folderul home, face backup, repara si testeaza live BTC si ETH.
 Testul nu trimite pe Discord si nu publica pe GitHub.
 """
 
@@ -16,7 +15,6 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-TARGET = Path(__file__).resolve().with_name("cryptoetf.py")
 START = "# === TREASURY LIVE START ==="
 END = "# === TREASURY LIVE END ==="
 
@@ -332,46 +330,81 @@ def apply_patch(source: str) -> str:
     return updated
 
 
-def live_test() -> None:
-    source = TARGET.read_text(encoding="utf-8")
-    if "__main__" not in source:
+def live_test(target: Path) -> None:
+    if "__main__" not in target.read_text(encoding="utf-8"):
         print("Sar peste testul live (lipseste garda __main__).")
         return
     code = (
+        "import sys; sys.path.insert(0, '.')\n"
         "import cryptoetf as c\n"
         "for a in ('BTC', 'ETH'):\n"
         "    r = c.get_treasury(a)\n"
         "    print(a, '|', r['holdings'], '|', r['date'], '|', r['source'])\n"
     )
-    print("\n--- Test live treasury ---", flush=True)
-    subprocess.run([sys.executable, "-c", code], cwd=TARGET.parent, timeout=600)
+    print("--- Test live treasury ---", flush=True)
+    try:
+        subprocess.run([sys.executable, "-c", code], cwd=target.parent, timeout=600)
+    except subprocess.TimeoutExpired:
+        print("Testul live a depasit 10 minute.")
 
 
-def main() -> int:
-    if not TARGET.is_file():
-        print(f"Nu gasesc {TARGET}. Pune patch-ul langa cryptoetf.py.")
-        return 1
-    source = TARGET.read_text(encoding="utf-8")
+def find_targets() -> list:
+    """Toate copiile cryptoetf.py din home si de langa acest script."""
+    found = set()
+    for root in {Path.home(), Path(__file__).resolve().parent}:
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                       and d not in ("venv", "env", "site-packages", "__pycache__")]
+            if "cryptoetf.py" in files:
+                found.add((Path(folder) / "cryptoetf.py").resolve())
+    return sorted(found)
+
+
+def patch_file(target: Path) -> bool:
+    source = target.read_text(encoding="utf-8")
     updated = apply_patch(source)
     if updated != source:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup = TARGET.with_name(f"cryptoetf.py.{stamp}.bak")
+        backup = target.with_name(f"cryptoetf.py.{stamp}.bak")
         backup.write_text(source, encoding="utf-8")
-        temp = TARGET.with_name("cryptoetf.py.tmp")
+        temp = target.with_name("cryptoetf.py.tmp")
         temp.write_text(updated, encoding="utf-8")
-        os.chmod(temp, TARGET.stat().st_mode)
-        os.replace(temp, TARGET)
-        print(f"Patch v10.3 aplicat: {TARGET}")
-        print(f"Backup: {backup.name}")
+        os.chmod(temp, target.stat().st_mode)
+        os.replace(temp, target)
+        print(f"REPARAT (backup: {backup.name})")
     else:
         print("v10.3 este deja aplicat.")
-    live_test()
-    return 0
+    left = [str(n) for n, line in enumerate(updated.splitlines(), 1)
+            if "FALLBACK STATIC" in line]
+    if left:
+        print(f"Atentie: 'FALLBACK STATIC' mai apare la liniile {', '.join(left)}.")
+    return True
+
+
+def main() -> int:
+    targets = find_targets()
+    if not targets:
+        print("Nu am gasit niciun cryptoetf.py.")
+        return 1
+    errors = 0
+    for target in targets:
+        print(f"\n=== {target}", flush=True)
+        try:
+            patch_file(target)
+            live_test(target)
+        except Exception as exc:
+            errors += 1
+            print(f"Nereparat: {type(exc).__name__}: {exc}")
+    print("\n--- Cron ---", flush=True)
+    try:
+        cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+        lines = [l for l in cron.splitlines()
+                 if "crypto" in l.lower() and not l.lstrip().startswith("#")]
+        print("\n".join(lines) or "Nicio linie 'crypto' in crontab-ul acestui user.")
+    except OSError:
+        print("crontab indisponibil.")
+    return 2 if errors else 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        print(f"Patch esuat: {type(exc).__name__}: {exc}")
-        raise SystemExit(2)
+    raise SystemExit(main())
