@@ -23,7 +23,7 @@ cron.log
 .env
 
 # App data and local state
-memory/
+/memory/
 *.sqlite3
 # Local nested clones/work dirs
 backup_repo/
