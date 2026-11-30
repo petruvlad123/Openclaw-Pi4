@@ -1,0 +1,79 @@
+📊 MARKET SENTIMENT ANALYZER v3.1
+🕒 Date: 2026-11-27 22:08 UTC
+=============================================
+
+🌍 GLOBAL MARKET SENTIMENT
+Score: 52.6/100
+Status: VALID
+Data Quality: 80.0%
+Sentiment: NEUTRAL
+
+📊 COMPONENT SCORES
+🌐 Macro: 28.6/100 (coverage 100.0%)
+📈 Equity: 63.3/100 (coverage 50.0%)
+₿ Crypto: 63.6/100 (coverage 100.0%)
+🔄 Market Structure: 64.0/100 (coverage 50.0%)
+
+🌐 MACRO INDICATORS
+💵 DXY: 104.01 (+0.33%)
+⚡ VIX: 23.81 [HIGH]
+📉 US10Y: 4.94% (+0.088 pp)
+
+📈 EQUITY MARKET
+CNN F&G: N/A
+🇺🇸 S&P 500 5-session: +1.74%
+💻 NASDAQ 5-session: +0.92%
+
+₿ CRYPTO MARKET
+😨 Crypto Fear & Greed: 12.0/100 [Alternative.me]
+🟠 BTC: $59,719.00 | 7d: +2.53%
+🔵 ETH: $1,659.95 | 7d: +4.01%
+BTC Dominance: N/A
+ETH Dominance: N/A
+USDT Dominance: N/A
+🔄 Altcoin Season: MIXED / TRANSITION (64/100, 30d)
+
+=============================================
+⚠️ ECONOMIC EVENT RISK
+Event Risk: 0/100
+
+ℹ️ No matching high-impact USD events detected.
+
+=============================================
+🧠 MARKET INTERPRETATION
+
+🔴 HIGH | CRYPTO EXTREME FEAR
+   Crypto Fear & Greed sub 20. Sentiment extrem de negativ. Poate crea oportunitati pentru investitorii cu orizont lung, dar nu confirma un minim BTC.
+
+🔴 HIGH | CRYPTO FEAR WITH POSITIVE BTC MOMENTUM
+   Sentiment crypto extrem de negativ, dar BTC are momentum pozitiv pe 7 zile. Divergenta interesanta de urmarit; nu este confirmare de inversare.
+
+🟡 MEDIUM | RISING US TREASURY YIELDS
+   Randamentul US10Y creste cu cel putin 5 puncte de baza intr-o sesiune. Poate pune presiune asupra activelor riscante.
+
+🟢 LOW | CRYPTO MOMENTUM POSITIVE
+   BTC si ETH au momentum pozitiv pe 7 zile. Tendinta recenta este constructiva.
+
+
+=============================================
+🔍 DATA SOURCE STATUS
+
+✅ Yahoo DXY: OK
+✅ Yahoo VIX: OK
+✅ Yahoo US10Y: OK
+✅ Yahoo SPY: OK
+✅ Yahoo QQQ: OK
+❌ CNN F&G: UNAVAILABLE
+❌ CMC Global: UNAVAILABLE
+❌ CMC USDT: UNAVAILABLE
+✅ CoinGecko: OK
+❌ Economic Calendar: UNAVAILABLE
+❌ Nasdaq IPO: UNAVAILABLE
+
+=============================================
+🏦 IPO MONITOR
+
+ℹ️ No qualifying major IPOs detected.
+
+=============================================
+END OF REPORT

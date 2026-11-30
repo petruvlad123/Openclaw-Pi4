@@ -735,44 +735,273 @@ def extract_reported_holdings(text: str, asset: str) -> Optional[float]:
     return max(candidates) if candidates else None
 
 
-def get_treasury(asset: str, price: Optional[float]) -> Dict:
-    config = {
-        "BTC": {"company": "Strategy", "ticker": "MSTR", "cik": "0001050446"},
-        "ETH": {"company": "BitMine", "ticker": "BMNR", "cik": "0001829311"},
-    }[asset]
-    result = {
-        **config, "holdings": None, "holdings_value_musd": None,
-        "pct_supply": None, "date": None, "source": "N/A",
-    }
+# === TREASURY LIVE START ===
+# treasury v10.5
+import json
+import os
+import re
+import time
+from datetime import date as _tr_date, datetime as _tr_datetime
+from pathlib import Path
+from typing import Dict, List, Optional
 
-    # Incercam mai intai filing-urile SEC recente. Parsingul automat este
-    # conservator: nu afisam o cantitate daca nu gasim o formulare explicita.
-    for filing in sec_recent_8k(config["cik"])[:5]:
-        filing_text = sec_filing_text(config["cik"], filing["accession"])
-        if not filing_text:
-            continue
-        holdings = extract_reported_holdings(filing_text, asset)
-        if holdings:
-            result["holdings"] = holdings
-            result["date"] = filing["date"]
-            result["source"] = "SEC EDGAR 8-K (extractie automata; verificati filing-ul)"
-            break
+import requests
 
-    # Fallback-urile sunt valori statice; nu trebuie confundate cu o valoare live.
-    if result["holdings"] is None:
-        fallback = {
-            "BTC": {"holdings": 553555, "date": "2026-04-07"},
-            "ETH": {"holdings": 5078386, "date": "2026-04-26"},
-        }[asset]
-        result["holdings"] = float(fallback["holdings"])
-        result["date"] = fallback["date"]
-        result["source"] = "FALLBACK STATIC - verificati data"
+TR_BASE = Path(__file__).resolve().parent
+TR_CACHE = TR_BASE / "treasury_cache.json"
+TR_STALE_DAYS = 10
+TR_MAX_FILINGS = 30
 
-    if price and result["holdings"]:
-        result["holdings_value_musd"] = round(
-            result["holdings"] * price / 1_000_000, 1
+# Ultimele cifre verificate din raportarile oficiale. Sunt doar prag minim:
+# orice raportare SEC mai noua le inlocuieste automat.
+TR_SEED = {
+    "BTC": {"holdings": 851305.0, "date": "2026-11-22"},
+    "ETH": {"holdings": 6085564.0, "date": "2026-11-22"},
+}
+
+TR_CONFIG = {
+    "BTC": {"company": "Strategy", "ticker": "MSTR",
+            "cik": "0001050446", "cg_id": "bitcoin"},
+    "ETH": {"company": "BitMine", "ticker": "BMNR",
+            "cik": "0001829311", "cg_id": "ethereum"},
+}
+
+TR_MONTH_DATE = r"([A-Z][a-z]+ \d{1,2}, ?\d{4})"
+
+
+def _tr_env(name: str) -> str:
+    """Citeste din environment, apoi din .env de langa script."""
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    try:
+        for line in (TR_BASE / ".env").read_text(encoding="utf-8-sig").splitlines():
+            key, sep, raw = line.strip().partition("=")
+            if sep and key.replace("export ", "").strip() == name:
+                return raw.strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def _tr_fetch(url: str, headers: Dict, params: Optional[Dict] = None):
+    for attempt in range(3):
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=25)
+            if response.status_code == 200:
+                return response
+            print(f"[Treasury] HTTP {response.status_code}: {url}")
+            if response.status_code not in (429, 500, 502, 503, 504):
+                return None
+        except requests.RequestException as exc:
+            print(f"[Treasury] {type(exc).__name__}: {url}")
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def _tr_sec(url: str):
+    time.sleep(0.2)  # SEC limiteaza la 10 cereri/secunda
+    return _tr_fetch(url, {"User-Agent": _tr_env("SEC_USER_AGENT"),
+                           "Accept-Encoding": "gzip, deflate"})
+
+
+def _tr_iso(text: str) -> Optional[str]:
+    try:
+        clean = text.replace(",", " ")
+        return _tr_datetime.strptime(" ".join(clean.split()), "%B %d %Y").date().isoformat()
+    except ValueError:
+        return None
+
+
+def _tr_text(html: str) -> str:
+    from bs4 import BeautifulSoup
+    text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+
+def _tr_parse_mstr(html: str) -> List[Dict]:
+    """Cauta tripletul: detineri, cost total (mld $), cost mediu ($).
+
+    Lucreaza pe textul plat, deci nu depinde de structura tabelelor HTML.
+    Tripletul e acceptat doar daca detineri x cost mediu = cost total (+/-2%).
+    """
+    text = _tr_text(html)
+    if not re.search(r"Aggregate\s*BTC\s*Holdings", text, re.I):
+        return []
+    text = re.sub(r"\(\s*\d\s*\)", " ", text)  # note de subsol
+    triple = re.compile(
+        r"(?<![\d,.$])(\d{1,3}(?:,\d{3})+)\s+"
+        r"\$\s*(\d+(?:\.\d+)?)(?:\s*billion)?\s+"
+        r"\$\s*(\d{1,3}(?:,\d{3})+)"
+    )
+    found = []
+    for match in triple.finditer(text):
+        holdings, total_bn, average = (
+            float(g.replace(",", "")) for g in match.groups()
         )
+        if holdings < 100_000 or total_bn <= 0:
+            continue
+        if abs(holdings * average / 1e9 / total_bn - 1) >= 0.02:
+            continue
+        # Data corecta este ultimul "As of ..." dinaintea cifrei.
+        dates = re.findall(r"As of\s+" + TR_MONTH_DATE,
+                           text[:match.start()], re.I)
+        as_of = _tr_iso(dates[-1]) if dates else None
+        if as_of:
+            found.append({"holdings": holdings, "date": as_of})
+    return found
+
+
+def _tr_parse_bmnr(html: str) -> List[Dict]:
+    text = _tr_text(html)
+    pattern = (r"As of " + TR_MONTH_DATE +
+               r".{0,120}?crypto\s+holdings\s+(?:are\s+|were\s+)?"
+               r"(?:comprised|consisting)\s+of\s+([\d,]{7,})\s*ETH\b")
+    found = []
+    for match in re.finditer(pattern, text, re.I):
+        as_of = _tr_iso(match.group(1))
+        if as_of:
+            found.append({"holdings": float(match.group(2).replace(",", "")),
+                          "date": as_of})
+    return found
+
+
+def _tr_from_sec(asset: str) -> Optional[Dict]:
+    agent = _tr_env("SEC_USER_AGENT")
+    if "@" not in agent or "example.com" in agent.lower():
+        print("[Treasury] SEC_USER_AGENT lipsa/invalid in .env; sar peste SEC.")
+        return None
+
+    cik = TR_CONFIG[asset]["cik"]
+    response = _tr_sec(f"https://data.sec.gov/submissions/CIK{cik}.json")
+    if not response:
+        return None
+    try:
+        recent = response.json()["filings"]["recent"]
+        filings = [
+            (acc, doc) for form, acc, doc in zip(
+                recent["form"], recent["accessionNumber"], recent["primaryDocument"])
+            if form in ("8-K", "8-K/A")
+        ][:TR_MAX_FILINGS]
+    except (ValueError, KeyError, TypeError):
+        print("[Treasury] Raspuns SEC neasteptat.")
+        return None
+
+    parser = _tr_parse_mstr if asset == "BTC" else _tr_parse_bmnr
+    for accession, primary in filings:  # de la cel mai nou la cel mai vechi
+        base = (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
+                f"{accession.replace('-', '')}/")
+        doc = _tr_sec(base + primary)
+        hits = parser(doc.text) if doc else []
+        if not hits:
+            index = _tr_sec(base + "index.json")
+            try:
+                items = index.json()["directory"]["item"] if index else []
+                names = [
+                    i["name"] for i in items
+                    if i["name"].lower().endswith((".htm", ".html"))
+                    and i["name"] != primary
+                    and "index" not in i["name"].lower()
+                    and not re.fullmatch(r"R\d+\.htm", i["name"])
+                ]
+            except (ValueError, KeyError, TypeError):
+                names = []
+            for name in names[:6]:
+                extra = _tr_sec(base + name)
+                hits = parser(extra.text) if extra else []
+                if hits:
+                    break
+        if hits:
+            best = max(hits, key=lambda h: h["date"])
+            return {**best, "source": "SEC EDGAR 8-K (v10.5)"}
+    print(f"[Treasury] {asset}: nicio cifra gasita in {len(filings)} filing-uri 8-K.")
+    return None
+
+
+def _tr_coingecko_headers() -> Dict:
+    headers = {"accept": "application/json"}
+    key = _tr_env("COINGECKO_API_KEY")
+    if key:
+        headers["x-cg-demo-api-key"] = key
+    return headers
+
+
+def _tr_supply(asset: str) -> Optional[float]:
+    response = _tr_fetch(
+        "https://api.coingecko.com/api/v3/coins/markets",
+        _tr_coingecko_headers(),
+        {"vs_currency": "usd", "ids": TR_CONFIG[asset]["cg_id"]},
+    )
+    try:
+        return float(response.json()[0]["circulating_supply"]) if response else None
+    except (ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def _tr_read_cache() -> Dict:
+    try:
+        return json.loads(TR_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _tr_write_cache(data: Dict) -> None:
+    try:
+        temp = TR_CACHE.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(temp, TR_CACHE)
+    except OSError as exc:
+        print(f"[Treasury] Nu pot scrie cache-ul: {exc}")
+
+
+def _tr_age(iso_date: str) -> int:
+    return (_tr_date.today() - _tr_date.fromisoformat(iso_date)).days
+
+
+def get_treasury(asset: str, price: Optional[float] = None) -> Dict:
+    cfg = TR_CONFIG[asset]
+    cache = _tr_read_cache()
+    cached = cache.get(asset)
+    try:
+        live = _tr_from_sec(asset)
+    except Exception as exc:  # o eroare SEC nu trebuie sa opreasca raportul
+        print(f"[Treasury] Eroare SEC {asset}: {type(exc).__name__}: {exc}")
+        live = None
+
+    # Baza: cea mai noua dintre valoarea verificata si cache.
+    data = {**TR_SEED[asset],
+            "source": "Raportare oficiala, valoare fixa verificata (nu live)"}
+    try:
+        if cached and cached["date"] > data["date"]:
+            data = {"holdings": float(cached["holdings"]), "date": cached["date"],
+                    "source": "Cache local SEC EDGAR"}
+    except (KeyError, TypeError, ValueError):
+        pass
+
+    if live and live["date"] >= data["date"]:
+        data = live
+        cache[asset] = {"holdings": live["holdings"], "date": live["date"]}
+        _tr_write_cache(cache)
+
+    result = {
+        "company": cfg["company"], "ticker": cfg["ticker"], "cik": cfg["cik"],
+        "holdings": None, "holdings_value_musd": None, "pct_supply": None,
+        "date": None, "source": "Indisponibil",
+    }
+    if data is None:
+        return result
+
+    result.update(data)
+    if result["date"] and _tr_age(result["date"]) > TR_STALE_DAYS:
+        result["source"] += f" - VECHI ({_tr_age(result['date'])} zile)"
+    if price:
+        result["holdings_value_musd"] = round(result["holdings"] * price / 1e6, 1)
+    supply = _tr_supply(asset)
+    if supply:
+        result["pct_supply"] = round(result["holdings"] / supply * 100, 4)
     return result
+# === TREASURY LIVE END ===
 
 
 def get_circulating_supply(asset: str) -> Optional[float]:
