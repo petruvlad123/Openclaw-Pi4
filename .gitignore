@@ -25,4 +25,3 @@ cron.log
 # App data and local state
 memory/
 *.sqlite3
-*.bak
