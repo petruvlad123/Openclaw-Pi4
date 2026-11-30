@@ -9,8 +9,8 @@ Automation and scripts for a Raspberry Pi 4 running OpenClaw. The repository is 
 - `productie/` — production code and local SQLite databases
   - Scripts: `test.py`, `cryptoetf.py`, `sentiment.py`
   - Databases: `crypto_reports.sqlite3`, `sentiment.db`
-- `scripts/` — helper scripts (e.g., `backup.sh`)
-- `docs/`, `dashboard_repo/`, `data/`, `output/`, `memory/`, `tmp_dash/`
+- `openclaw/scripts/` — helper scripts (e.g., `backup.sh`)
+- `openclaw/docs/`, `dashboard_repo/`, `data/`, `openclaw/output/`, `openclaw/memory/`, `tmp_dash/`
 
 Local checkout on the Pi (default): `~/.openclaw/workspace/sefu/Openclaw-Pi4`
 
@@ -58,13 +58,13 @@ If you automate via cron/systemd, point commands to the `productie/` scripts and
 
 Examples (UTC/Bucharest as desired):
 - `test.py` weekly report
-- `scripts/backup.sh` for periodic backups (see `docs/BACKUP.md`)
+- `openclaw/scripts/backup.sh` for periodic backups (see `openclaw/docs/BACKUP.md`)
 
 ## Backup Automation
 
 Automatic git commits and push of local changes.
-- Script: `scripts/backup.sh`
-- See: `docs/BACKUP.md`
+- Script: `openclaw/scripts/backup.sh`
+- See: `openclaw/docs/BACKUP.md`
 
 ## Remote
 

@@ -2,7 +2,8 @@
 set -euo pipefail
 # Auto-backup: commit and push any repository changes
 # Repo root: /home/pi/.openclaw/workspace/sefu
-cd /home/pi/.openclaw/workspace/sefu
+# cd to repo root (relative to this script)
+cd "$(cd "$(dirname "$0")/.." && pwd)"
 
 # Ensure we have a remote
 if ! git remote get-url origin >/dev/null 2>&1; then
