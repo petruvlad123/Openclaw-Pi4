@@ -25,3 +25,8 @@ cron.log
 # App data and local state
 memory/
 *.sqlite3
+# Local nested clones/work dirs
+backup_repo/
+Openclaw-Pi4/
+# Python/cache
+*.pyc
